@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jobseeker-copilot-mcp"
+version = "0.1.0"
+description = "Local-first MCP server for JobSeeker Copilot: candidate profile, evidence, jobs, applications, and import/export."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "mcp>=2.0",
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+jobseeker-copilot-mcp = "jobseeker_mcp.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jobseeker_mcp"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
