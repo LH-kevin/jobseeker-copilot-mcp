@@ -26,7 +26,8 @@ INSTRUCTIONS = """\
 JobSeeker Copilot MCP Server 提供本地求职数据的工具接口与持久化能力。
 
 职责边界：求职判断、流程编排、文案生成由 JobSeeker Copilot Skill / 宿主 Agent 完成；
-本服务只保存用户确认过的档案、证据、岗位、匹配分析、投递与事件记录，并提供导入导出。
+本服务只保存用户确认过的档案、证据、岗位、匹配分析、简历版本、投递与事件记录，并提供导入导出。
+简历版本为追加式快照，内容须经用户确认后保存，本服务不生成、不改写简历内容。
 
 安全边界：不做招聘网站登录、自动投递、自动私信、自动提交测评或接受 Offer；
 不提供任意文件读写、Shell、任意 SQL 或通用网络抓取；外部岗位核验由宿主联网能力完成，
@@ -234,6 +235,65 @@ def create_server(workspace_path: str | Path | None = None, name: str = "jobseek
         """按 assessment_id 读取岗位匹配分析。"""
         return call(lambda: services.get_job_assessment(ws, assessment_id))
 
+    # -- resume versions ---------------------------------------------------
+
+    @server.tool(annotations=WRITE)
+    def save_resume_version(
+        title: str,
+        content: str,
+        content_format: str = "markdown",
+        job_id: str = "",
+        summary: str = "",
+        linked_experiences: list[str] | None = None,
+        linked_evidence_ids: list[str] | None = None,
+        confirmed_by_user: bool = False,
+        note: str = "",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """保存一个经用户确认的简历版本（追加式快照，不覆盖旧版本）。
+        title 是版本名（如「A 版 · AI 应用与 Agent」），同一 title + job_id 下 version 自动递增；
+        content_format: markdown/text；正文快照写入 artifacts/resumes/。
+        内容由 Skill/Host 生成并先向用户展示，confirmed_by_user 不为 true 时拒绝保存。"""
+        return call(
+            lambda: services.save_resume_version(
+                ws,
+                title=title,
+                content=content,
+                content_format=content_format,
+                job_id=job_id,
+                summary=summary,
+                linked_experiences=linked_experiences,
+                linked_evidence_ids=linked_evidence_ids,
+                confirmed_by_user=confirmed_by_user,
+                note=note,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @server.tool(annotations=READ_ONLY)
+    def get_resume_version(resume_id: str, include_content: bool = False) -> dict[str, Any]:
+        """按 resume_id 读取简历版本元数据（含关联经历与证据 ID）；默认不返回正文，
+        include_content=true 时才返回完整文本。"""
+        return call(lambda: services.get_resume_version(ws, resume_id, include_content=include_content))
+
+    @server.tool(annotations=READ_ONLY)
+    def list_resume_versions(
+        title: str = "",
+        job_id: str = "",
+        query: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """列出简历版本摘要（版本号、岗位、格式、字数、sha256、时间），不返回正文。"""
+        return call(
+            lambda: services.list_resume_versions(ws, title=title, job_id=job_id, query=query, limit=limit)
+        )
+
+    @server.tool(annotations=WRITE)
+    def export_resume(resume_id: str, include_content: bool = False) -> dict[str, Any]:
+        """把已保存的简历版本原样导出到 exports/resumes/<resume_id>.md|.txt，返回路径、字节数与
+        sha256；默认不返回正文，include_content=true 时才返回。"""
+        return call(lambda: services.export_resume(ws, resume_id, include_content=include_content))
+
     # -- applications & events --------------------------------------------
 
     @server.tool(annotations=WRITE)
@@ -241,6 +301,7 @@ def create_server(workspace_path: str | Path | None = None, name: str = "jobseek
         company: str,
         role: str,
         job_id: str | None = None,
+        resume_id: str = "",
         location: str = "",
         source_url: str = "",
         posted_date: str = "",
@@ -257,13 +318,15 @@ def create_server(workspace_path: str | Path | None = None, name: str = "jobseek
         notes: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """创建投递记录（只落库，不执行投递）。传 job_id 时会用岗位记录补全空缺字段。"""
+        """创建投递记录（只落库，不执行投递）。传 job_id 时会用岗位记录补全空缺字段；
+        resume_id 可关联使用的简历版本（不传则留空）。"""
         return call(
             lambda: services.create_application(
                 ws,
                 company=company,
                 role=role,
                 job_id=job_id,
+                resume_id=resume_id,
                 location=location,
                 source_url=source_url,
                 posted_date=posted_date,

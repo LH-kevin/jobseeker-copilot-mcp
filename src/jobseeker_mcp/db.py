@@ -19,7 +19,7 @@ from typing import Iterator
 
 from .errors import CONFLICT, WORKSPACE_BUSY, McpToolError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT_MS = 5000
 
 MIGRATIONS: list[tuple[int, str]] = [
@@ -141,6 +141,34 @@ MIGRATIONS: list[tuple[int, str]] = [
             created_at TEXT NOT NULL,
             PRIMARY KEY (tool_name, idempotency_key)
         );
+        """,
+    ),
+    (
+        2,
+        """
+        CREATE TABLE resume_versions (
+            resume_id TEXT PRIMARY KEY,
+            job_id TEXT REFERENCES jobs(job_id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            content_format TEXT NOT NULL DEFAULT 'markdown',
+            content TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            linked_experiences_json TEXT NOT NULL DEFAULT '[]',
+            linked_evidence_json TEXT NOT NULL DEFAULT '[]',
+            artifact_path TEXT NOT NULL DEFAULT '',
+            sha256 TEXT NOT NULL,
+            char_count INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT '',
+            confirmed_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_resumes_job ON resume_versions(job_id);
+        CREATE INDEX idx_resumes_title ON resume_versions(title, version);
+        CREATE INDEX idx_resumes_created ON resume_versions(created_at);
+
+        ALTER TABLE applications ADD COLUMN resume_id TEXT REFERENCES resume_versions(resume_id) ON DELETE SET NULL;
+        CREATE INDEX idx_applications_resume ON applications(resume_id);
         """,
     ),
 ]

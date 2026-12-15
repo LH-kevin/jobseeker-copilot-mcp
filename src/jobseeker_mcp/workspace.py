@@ -139,6 +139,7 @@ class Workspace:
                 "evidence": _count(conn, "evidence"),
                 "jobs": _count(conn, "jobs"),
                 "job_assessments": _count(conn, "job_assessments"),
+                "resume_versions": _count(conn, "resume_versions"),
                 "applications": _count(conn, "applications"),
                 "application_events": _count(conn, "application_events"),
             }
