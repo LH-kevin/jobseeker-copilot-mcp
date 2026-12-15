@@ -132,6 +132,10 @@ SQLite 表：`schema_migrations`、`candidate_profile`、`profile_versions`、`e
 
 # STDIO 端到端冒烟：真实子进程 + 官方 MCP 客户端，列出 42 个工具并跑通主要流程
 .venv/Scripts/python.exe scripts/smoke_stdio.py
+
+# 宿主配置级冒烟：按宿主 mcp.json 里的实际条目启动（从无关工作目录，验证不依赖 cwd），
+# 检查工具发现、workspace_initialize 与只读汇总；不会写入示例数据
+.venv/Scripts/python.exe scripts/smoke_host_config.py --config "C:/Users/<you>/.workbuddy/mcp.json" --server jobseeker-copilot
 ```
 
 测试覆盖：工作区幂等初始化与备份、路径越界拒绝、档案补丁与版本、Markdown 往返、证据状态约束、岗位更新不清空 JD 快照、匹配分析、简历版本确认门槛与追加式版本号、证据/岗位关联校验、正文默认隐藏、原样导出校验、投递创建/更新/事件与简历关联、面试新建/局部更新/问题归一化与复盘 upsert、作业局部更新与状态约束、Offer 必填/范围校验与比较算术、风险对象存在性校验与处置日期自动维护、全库检索的类型过滤/排序/通配符转义与片段截断、汇总窗口与逾期标记、v1 工作区就地迁移到最新 schema、幂等键重放、CSV 导出与导入 dry-run / 冲突 skip|update、多线程并发写入不丢记录。
@@ -142,7 +146,7 @@ SQLite 表：`schema_migrations`、`candidate_profile`、`profile_versions`、`e
 
 尚未实现（架构文档后续阶段）：
 
-- P4：Codex / Claude Code / WorkBuddy / DeepSeek Harness 逐个真实配置与冒烟；多进程迁移锁与备份恢复演练。
+- P4：WorkBuddy 已写入 `~/.workbuddy/mcp.json` 并通过 `smoke_host_config.py` 配置级冒烟（真实工作区 `<workspace>`），待在客户端 Trust 后做一次会话内调用确认；Claude Code / Codex / DeepSeek Harness 待逐个配置；多进程迁移锁与备份恢复演练待做。
 - 可选只读 Resources（`jobseeker://...`）与 MCP Prompts 不进入核心路径。
 - 数据库级加密（SQLCipher）不在范围内，建议依赖操作系统磁盘加密。
 
