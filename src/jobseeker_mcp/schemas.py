@@ -19,6 +19,26 @@ VERDICTS: tuple[str, ...] = ("强匹配", "部分匹配", "明显缺口", "信�
 RISK_LEVELS: tuple[str, ...] = ("未知", "低", "中", "高")
 VERIFICATION_STATUSES: tuple[str, ...] = ("待核验", "外部核验", "未核实")
 RESUME_FORMATS: tuple[str, ...] = ("markdown", "text")
+INTERVIEW_STATUSES: tuple[str, ...] = ("准备中", "已完成", "已取消")
+INTERVIEW_OUTCOMES: tuple[str, ...] = ("待定", "待反馈", "进入下一轮", "已通过", "未通过")
+ASSIGNMENT_STATUSES: tuple[str, ...] = ("待评估", "已接受", "进行中", "已提交", "已放弃", "已拒绝")
+OFFER_SOURCE_TYPES: tuple[str, ...] = ("书面 Offer", "口头承诺", "JD 信息", "待核实")
+OFFER_STATUSES: tuple[str, ...] = ("已收到", "考虑中", "已接受", "已拒绝", "已过期", "已撤回")
+RISK_TARGET_TYPES: tuple[str, ...] = ("job", "application", "offer", "company", "other")
+RISK_VERIFICATION_STATUSES: tuple[str, ...] = ("待核查", "需要核实", "已核实", "无法核实")
+RISK_DISPOSAL_STATUSES: tuple[str, ...] = ("未处理", "跟进中", "已处置", "已忽略")
+SEARCH_OBJECT_TYPES: tuple[str, ...] = (
+    "evidence",
+    "jobs",
+    "job_assessments",
+    "resume_versions",
+    "applications",
+    "interview_sessions",
+    "interview_reviews",
+    "assignments",
+    "offers",
+    "risk_records",
+)
 
 MAX_TEXT = 20000
 MAX_RESUME_TEXT = 30000
@@ -156,9 +176,14 @@ class JobAssessmentIn(BaseModel):
         return _check_choice(v, VERDICTS, "verdict")
 
 
-def _check_list(values: list[str], field: str, item_limit: int = MAX_SHORT) -> list[str]:
-    if len(values) > MAX_LIST_ITEMS:
-        raise McpToolError(VALIDATION_ERROR, f"字段 {field} 最多 {MAX_LIST_ITEMS} 项。")
+def _check_list(
+    values: list[str],
+    field: str,
+    item_limit: int = MAX_SHORT,
+    max_items: int = MAX_LIST_ITEMS,
+) -> list[str]:
+    if len(values) > max_items:
+        raise McpToolError(VALIDATION_ERROR, f"字段 {field} 最多 {max_items} 项。")
     cleaned: list[str] = []
     for item in values:
         if not isinstance(item, str) or not item.strip():
@@ -215,6 +240,204 @@ class ResumeIn(BaseModel):
     @classmethod
     def _linked_evidence_ids(cls, v: list[str]) -> list[str]:
         return _check_list(v, "linked_evidence_ids", item_limit=80)
+
+
+# --- Interviews -------------------------------------------------------------
+
+
+class InterviewQuestionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(min_length=1, max_length=2000)
+    answer: str = Field(default="", max_length=4000)
+    follow_up: str = Field(default="", max_length=2000)
+    improvement: str = Field(default="", max_length=2000)
+
+    @field_validator("question")
+    @classmethod
+    def _question(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise McpToolError(VALIDATION_ERROR, "question 不能为空。")
+        return cleaned
+
+
+class InterviewSessionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    application_id: str = Field(min_length=1, max_length=80)
+    round: str = Field(min_length=1, max_length=100)
+    scheduled_date: str = Field(default="", max_length=40)
+    interview_format: str = Field(default="", max_length=100)
+    interviewer: str = Field(default="", max_length=200)
+    status: str = "准备中"
+    outcome: str = "待定"
+    questions: list[InterviewQuestionIn] = Field(default_factory=list, max_length=50)
+    prep_notes: str = Field(default="", max_length=MAX_TEXT)
+    notes: str = Field(default="", max_length=MAX_TEXT)
+
+    @field_validator("round")
+    @classmethod
+    def _round(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise McpToolError(VALIDATION_ERROR, "round 不能为空。")
+        return cleaned
+
+    @field_validator("status")
+    @classmethod
+    def _status(cls, v: str) -> str:
+        return _check_choice(v, INTERVIEW_STATUSES, "status")
+
+    @field_validator("outcome")
+    @classmethod
+    def _outcome(cls, v: str) -> str:
+        return _check_choice(v, INTERVIEW_OUTCOMES, "outcome")
+
+
+class InterviewReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    summary: str = Field(default="", max_length=MAX_TEXT)
+    strengths: list[str] = Field(default_factory=list)
+    evidence_gaps: list[str] = Field(default_factory=list)
+    knowledge_gaps: list[str] = Field(default_factory=list)
+    structure_issues: list[str] = Field(default_factory=list)
+    company_insights: list[str] = Field(default_factory=list)
+    hr_followups: list[str] = Field(default_factory=list)
+    next_actions: list[str] = Field(default_factory=list)
+    practice_questions: list[str] = Field(default_factory=list)
+    follow_up_date: str = Field(default="", max_length=40)
+
+    @field_validator(
+        "strengths",
+        "evidence_gaps",
+        "knowledge_gaps",
+        "structure_issues",
+        "company_insights",
+        "hr_followups",
+        "next_actions",
+        "practice_questions",
+    )
+    @classmethod
+    def _lists(cls, v: list[str], info) -> list[str]:
+        return _check_list(v, info.field_name, item_limit=1000, max_items=30)
+
+
+# --- Take-home assignments --------------------------------------------------
+
+
+class AssignmentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    application_id: str = Field(min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=MAX_SHORT)
+    requirements: str = Field(default="", max_length=MAX_TEXT)
+    rules: str = Field(default="", max_length=MAX_TEXT)
+    deadline: str = Field(default="", max_length=40)
+    estimated_hours: str = Field(default="", max_length=40)
+    deliverables: list[str] = Field(default_factory=list)
+    ip_risks: list[str] = Field(default_factory=list)
+    status: str = "待评估"
+    notes: str = Field(default="", max_length=MAX_TEXT)
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise McpToolError(VALIDATION_ERROR, "title 不能为空。")
+        return cleaned
+
+    @field_validator("status")
+    @classmethod
+    def _status(cls, v: str) -> str:
+        return _check_choice(v, ASSIGNMENT_STATUSES, "status")
+
+    @field_validator("deliverables", "ip_risks")
+    @classmethod
+    def _lists(cls, v: list[str], info) -> list[str]:
+        return _check_list(v, info.field_name, item_limit=500)
+
+
+# --- Offers -----------------------------------------------------------------
+
+
+class OfferIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    application_id: str = Field(min_length=1, max_length=80)
+    contract_entity: str = Field(default="", max_length=MAX_SHORT)
+    source_type: str = "待核实"
+    base_monthly: float | None = Field(default=None, ge=0, le=100_000_000)
+    fixed_months: float = Field(default=12, gt=0, le=36)
+    probation_monthly: float | None = Field(default=None, ge=0, le=100_000_000)
+    probation_months: float = Field(default=0, ge=0, le=24)
+    bonus_conservative: float = Field(default=0, ge=0, le=1_000_000_000)
+    bonus_neutral: float = Field(default=0, ge=0, le=1_000_000_000)
+    bonus_optimistic: float = Field(default=0, ge=0, le=1_000_000_000)
+    equity_text: str = Field(default="", max_length=1000)
+    social_insurance: str = Field(default="", max_length=500)
+    location: str = Field(default="", max_length=200)
+    work_hours: str = Field(default="", max_length=500)
+    role_duties: str = Field(default="", max_length=2000)
+    reporting: str = Field(default="", max_length=500)
+    growth: str = Field(default="", max_length=1000)
+    restrictive_clauses: str = Field(default="", max_length=2000)
+    risks: str = Field(default="", max_length=2000)
+    pending_confirmations: list[str] = Field(default_factory=list)
+    received_date: str = Field(default="", max_length=40)
+    reply_deadline: str = Field(default="", max_length=40)
+    status: str = "已收到"
+    analysis_summary: str = Field(default="", max_length=MAX_TEXT)
+    notes: str = Field(default="", max_length=MAX_TEXT)
+
+    @field_validator("source_type")
+    @classmethod
+    def _source_type(cls, v: str) -> str:
+        return _check_choice(v, OFFER_SOURCE_TYPES, "source_type")
+
+    @field_validator("status")
+    @classmethod
+    def _status(cls, v: str) -> str:
+        return _check_choice(v, OFFER_STATUSES, "status")
+
+    @field_validator("pending_confirmations")
+    @classmethod
+    def _pending(cls, v: list[str]) -> list[str]:
+        return _check_list(v, "pending_confirmations", item_limit=500, max_items=30)
+
+
+# --- Risk records -----------------------------------------------------------
+
+
+class RiskRecordIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_type: str
+    target_id: str = Field(default="", max_length=80)
+    signal: str = Field(min_length=1, max_length=2000)
+    evidence: str = Field(default="", max_length=5000)
+    source_url: str = Field(default="", max_length=1000)
+    level: str = "未知"
+    verification_status: str = "待核查"
+
+    @field_validator("target_type")
+    @classmethod
+    def _target_type(cls, v: str) -> str:
+        return _check_choice(v, RISK_TARGET_TYPES, "target_type")
+
+    @field_validator("signal")
+    @classmethod
+    def _signal(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise McpToolError(VALIDATION_ERROR, "signal 不能为空。")
+        return cleaned
+
+    @field_validator("level")
+    @classmethod
+    def _level(cls, v: str) -> str:
+        return _check_choice(v, RISK_LEVELS, "level")
+
+    @field_validator("verification_status")
+    @classmethod
+    def _verification(cls, v: str) -> str:
+        return _check_choice(v, RISK_VERIFICATION_STATUSES, "verification_status")
 
 
 # Fields a caller may set or patch on an application record.

@@ -18,7 +18,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_TOOLS = 27
+EXPECTED_TOOLS = 42
 
 
 async def main() -> int:
@@ -56,7 +56,7 @@ async def main() -> int:
             assert status["initialized"] is False
             init_result = await call("workspace_initialize")
             assert init_result["created"] is True
-            assert init_result["schema_version"] == 2
+            assert init_result["schema_version"] == 3
             print("PASS workspace_initialize")
 
             # 2. candidate profile
@@ -165,13 +165,130 @@ async def main() -> int:
             assert csv_dry["conflict_count"] == 0 and csv_dry["unchanged_count"] == 1
             print("PASS applications + events + csv export/dry-run")
 
-            # 6. backup + final status
+            # 6. interviews + review
+            interview = await call(
+                "save_interview_session",
+                application_id=app["application_id"],
+                round="一面",
+                scheduled_date="2026-12-18",
+                interview_format="视频",
+                interviewer="张工",
+                questions=[{"question": "召回怎么做的", "answer": "四路召回", "improvement": "先讲口径"}],
+            )
+            reviewed = await call(
+                "save_interview_review",
+                session_id=interview["session_id"],
+                summary="RAG 链路讲清楚了，整体不错",
+                strengths=["指标口径讲清楚了"],
+                knowledge_gaps=["缺灰度经验"],
+                next_actions=["补系统设计"],
+            )
+            loaded_session = await call("get_interview_session", session_id=interview["session_id"])
+            assert loaded_session["review"]["review_id"] == reviewed["review_id"]
+            assert loaded_session["questions"][0]["answer"] == "四路召回"
+            interview_list = await call("list_interview_sessions", application_id=app["application_id"])
+            assert interview_list["count"] == 1 and interview_list["items"][0]["has_review"] == 1
+            print("PASS interview session + review")
+
+            # 7. take-home assignment
+            assignment = await call(
+                "save_assignment",
+                application_id=app["application_id"],
+                title="RAG 检索小作业",
+                deadline="2026-12-20",
+                estimated_hours="3h",
+                deliverables=["notebook", "README"],
+                rules="允许开源组件，禁止 AI 代写",
+            )
+            patched_assignment = await call(
+                "update_assignment",
+                task_id=assignment["task_id"],
+                patch={"status": "进行中", "ip_risks": ["涉及真实客户数据"]},
+            )
+            assert patched_assignment["assignment"]["status"] == "进行中"
+            loaded_assignment = await call("get_assignment", task_id=assignment["task_id"])
+            assert loaded_assignment["deliverables"] == ["notebook", "README"]
+            assert loaded_assignment["requirements"] == ""
+            print("PASS assignment + update + get")
+
+            # 8. offer + compare
+            offer = await call(
+                "save_offer",
+                application_id=app["application_id"],
+                contract_entity="示例科技（上海）有限公司",
+                source_type="书面 Offer",
+                base_monthly=30000,
+                fixed_months=13,
+                bonus_neutral=30000,
+                reply_deadline="2026-12-25",
+                pending_confirmations=["年终奖写入合同"],
+                analysis_summary="方向匹配；需确认年终奖条件",
+            )
+            patched_offer = await call(
+                "save_offer",
+                application_id=app["application_id"],
+                offer_id=offer["offer_id"],
+                status="考虑中",
+            )
+            assert patched_offer["created"] is False
+            loaded_offer = await call("get_offer", offer_id=offer["offer_id"])
+            assert loaded_offer["base_monthly"] == 30000 and loaded_offer["status"] == "考虑中"
+            compared = await call("compare_offers", application_id=app["application_id"])
+            assert compared["count"] == 1
+            assert compared["items"][0]["fixed_annual"] == 390000
+            assert compared["items"][0]["annual_cash"]["neutral"] == 420000
+            print("PASS offer + update + compare")
+
+            # 9. risk record + resolution
+            risk = await call(
+                "save_risk_record",
+                target_type="application",
+                target_id=app["application_id"],
+                signal="HR 口头承诺年终奖，但合同未写明",
+                evidence="沟通记录",
+                level="中",
+                verification_status="需要核实",
+            )
+            resolved = await call(
+                "update_risk_resolution",
+                risk_id=risk["risk_id"],
+                disposal_status="已处置",
+                resolution="已要求 HR 补充书面说明",
+            )
+            assert resolved["risk"]["disposal_status"] == "已处置"
+            assert resolved["risk"]["resolved_at"]
+            risks = await call("list_risk_records", disposal_status="已处置")
+            assert risks["count"] == 1
+            print("PASS risk record + resolution")
+
+            # 10. local search + workspace summary
+            found = await call("search_workspace", query="RAG")
+            assert found["count"] > 0
+            found_types = {item["object_type"] for item in found["items"]}
+            assert "resume_versions" in found_types and "interview_reviews" in found_types
+            narrow = await call("search_workspace", query="RAG", object_types=["jobs"])
+            assert narrow["count"] == 1 and narrow["items"][0]["object_type"] == "jobs"
+            summary = await call("get_workspace_summary", days=7)
+            assert summary["counts"]["offers"] == 1
+            assert summary["counts"]["risk_records"] == 1
+            assert summary["upcoming_interviews"][0]["session_id"] == interview["session_id"]
+            assert summary["assignments_due"][0]["task_id"] == assignment["task_id"]
+            assert summary["offers_pending"][0]["offer_id"] == offer["offer_id"]
+            assert summary["open_risk_count"] == 0
+            assert summary["interviews_awaiting_review"] == []
+            print("PASS search + workspace summary")
+
+            # 11. backup + final status
             backup = await call("workspace_backup")
             assert backup["backup_path"].startswith("backups/")
             final = await call("workspace_status")
             assert final["counts"]["applications"] == 1
             assert final["counts"]["evidence"] == 1
             assert final["counts"]["resume_versions"] == 1
+            assert final["counts"]["interview_sessions"] == 1
+            assert final["counts"]["assignments"] == 1
+            assert final["counts"]["offers"] == 1
+            assert final["counts"]["risk_records"] == 1
             assert final["candidate_profile_version"] == 2
             print("PASS backup + final status")
             print(f"workspace: {workspace}")

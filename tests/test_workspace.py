@@ -15,7 +15,7 @@ def test_initialize_is_idempotent_and_preserves_data(tmp_path):
     ws = Workspace(tmp_path / "data")
     first = ws.initialize()
     assert first["created"] is True
-    assert first["schema_version"] == 2
+    assert first["schema_version"] == 3
     assert (ws.path / "workspace.json").exists()
     assert (ws.path / "imports").is_dir()
     assert (ws.path / "exports").is_dir()

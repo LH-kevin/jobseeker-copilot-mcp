@@ -26,7 +26,8 @@ INSTRUCTIONS = """\
 JobSeeker Copilot MCP Server 提供本地求职数据的工具接口与持久化能力。
 
 职责边界：求职判断、流程编排、文案生成由 JobSeeker Copilot Skill / 宿主 Agent 完成；
-本服务只保存用户确认过的档案、证据、岗位、匹配分析、简历版本、投递与事件记录，并提供导入导出。
+本服务只保存用户确认过的档案、证据、岗位、匹配分析、简历版本、投递与事件、面试与复盘、
+笔试作业、Offer 与风险记录，并提供本地检索、汇总与导入导出。
 简历版本为追加式快照，内容须经用户确认后保存，本服务不生成、不改写简历内容。
 
 安全边界：不做招聘网站登录、自动投递、自动私信、自动提交测评或接受 Offer；
@@ -294,6 +295,321 @@ def create_server(workspace_path: str | Path | None = None, name: str = "jobseek
         sha256；默认不返回正文，include_content=true 时才返回。"""
         return call(lambda: services.export_resume(ws, resume_id, include_content=include_content))
 
+    # -- interviews & reviews ---------------------------------------------
+
+    @server.tool(annotations=WRITE)
+    def save_interview_session(
+        application_id: str,
+        round: str | None = None,
+        scheduled_date: str | None = None,
+        interview_format: str | None = None,
+        interviewer: str | None = None,
+        status: str | None = None,
+        outcome: str | None = None,
+        questions: list[Any] | None = None,
+        prep_notes: str | None = None,
+        notes: str | None = None,
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """新建或更新一次面试记录。新建时 round 必填；传 session_id 时按该 ID 更新，
+        未传（None）的字段保持原值。
+        status: 准备中/已完成/已取消；outcome: 待定/待反馈/进入下一轮/已通过/未通过；
+        questions 为对象数组（question 必填，answer/follow_up/improvement 可选）或纯问题字符串。"""
+        return call(
+            lambda: services.save_interview_session(
+                ws,
+                application_id=application_id,
+                round=round,
+                scheduled_date=scheduled_date,
+                interview_format=interview_format,
+                interviewer=interviewer,
+                status=status,
+                outcome=outcome,
+                questions=questions,
+                prep_notes=prep_notes,
+                notes=notes,
+                session_id=session_id,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @server.tool(annotations=READ_ONLY)
+    def get_interview_session(session_id: str) -> dict[str, Any]:
+        """读取一次面试记录（含问题与回答）及其复盘（如有）。"""
+        return call(lambda: services.get_interview_session(ws, session_id))
+
+    @server.tool(annotations=WRITE)
+    def save_interview_review(
+        session_id: str,
+        summary: str | None = None,
+        strengths: list[str] | None = None,
+        evidence_gaps: list[str] | None = None,
+        knowledge_gaps: list[str] | None = None,
+        structure_issues: list[str] | None = None,
+        company_insights: list[str] | None = None,
+        hr_followups: list[str] | None = None,
+        next_actions: list[str] | None = None,
+        practice_questions: list[str] | None = None,
+        follow_up_date: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """为一次面试保存复盘（每个面试一份，重复保存按传入字段更新）。"""
+        return call(
+            lambda: services.save_interview_review(
+                ws,
+                session_id=session_id,
+                summary=summary,
+                strengths=strengths,
+                evidence_gaps=evidence_gaps,
+                knowledge_gaps=knowledge_gaps,
+                structure_issues=structure_issues,
+                company_insights=company_insights,
+                hr_followups=hr_followups,
+                next_actions=next_actions,
+                practice_questions=practice_questions,
+                follow_up_date=follow_up_date,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @server.tool(annotations=READ_ONLY)
+    def list_interview_sessions(
+        application_id: str = "",
+        status: str = "",
+        outcome: str = "",
+        query: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """列出面试摘要（公司、岗位、轮次、日期、状态、是否有复盘），不含问题与复盘正文。"""
+        return call(
+            lambda: services.list_interview_sessions(
+                ws,
+                application_id=application_id,
+                status=status,
+                outcome=outcome,
+                query=query,
+                limit=limit,
+            )
+        )
+
+    # -- take-home assignments --------------------------------------------
+
+    @server.tool(annotations=WRITE)
+    def save_assignment(
+        application_id: str,
+        title: str,
+        requirements: str = "",
+        rules: str = "",
+        deadline: str = "",
+        estimated_hours: str = "",
+        deliverables: list[str] | None = None,
+        ip_risks: list[str] | None = None,
+        status: str = "待评估",
+        notes: str = "",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """保存一条笔试/面试作业记录。status: 待评估/已接受/进行中/已提交/已放弃/已拒绝。"""
+        return call(
+            lambda: services.save_assignment(
+                ws,
+                application_id=application_id,
+                title=title,
+                requirements=requirements,
+                rules=rules,
+                deadline=deadline,
+                estimated_hours=estimated_hours,
+                deliverables=deliverables,
+                ip_risks=ip_risks,
+                status=status,
+                notes=notes,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @server.tool(annotations=WRITE)
+    def update_assignment(
+        task_id: str,
+        patch: dict[str, Any],
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """局部更新面试作业：title、requirements、rules、deadline、estimated_hours、
+        deliverables、ip_risks、status、notes。"""
+        return call(
+            lambda: services.update_assignment(ws, task_id, patch, idempotency_key=idempotency_key)
+        )
+
+    @server.tool(annotations=READ_ONLY)
+    def get_assignment(task_id: str) -> dict[str, Any]:
+        """按 task_id 读取面试作业完整记录。"""
+        return call(lambda: services.get_assignment(ws, task_id))
+
+    # -- offers ------------------------------------------------------------
+
+    @server.tool(annotations=WRITE)
+    def save_offer(
+        application_id: str,
+        offer_id: str | None = None,
+        contract_entity: str | None = None,
+        source_type: str | None = None,
+        base_monthly: float | None = None,
+        fixed_months: float | None = None,
+        probation_monthly: float | None = None,
+        probation_months: float | None = None,
+        bonus_conservative: float | None = None,
+        bonus_neutral: float | None = None,
+        bonus_optimistic: float | None = None,
+        equity_text: str | None = None,
+        social_insurance: str | None = None,
+        location: str | None = None,
+        work_hours: str | None = None,
+        role_duties: str | None = None,
+        reporting: str | None = None,
+        growth: str | None = None,
+        restrictive_clauses: str | None = None,
+        risks: str | None = None,
+        pending_confirmations: list[str] | None = None,
+        received_date: str | None = None,
+        reply_deadline: str | None = None,
+        status: str | None = None,
+        analysis_summary: str | None = None,
+        notes: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """新建或更新 Offer 记录（传 offer_id 时更新，未传的字段保持原值）。
+        金额为人民币元、税前；fixed_months 默认 12；bonus_* 为保守/中性/乐观年度浮动现金；
+        equity_text 仅文字记录，不折算现金。source_type: 书面 Offer/口头承诺/JD 信息/待核实；
+        status: 已收到/考虑中/已接受/已拒绝/已过期/已撤回。"""
+        return call(
+            lambda: services.save_offer(
+                ws,
+                application_id=application_id,
+                offer_id=offer_id,
+                contract_entity=contract_entity,
+                source_type=source_type,
+                base_monthly=base_monthly,
+                fixed_months=fixed_months,
+                probation_monthly=probation_monthly,
+                probation_months=probation_months,
+                bonus_conservative=bonus_conservative,
+                bonus_neutral=bonus_neutral,
+                bonus_optimistic=bonus_optimistic,
+                equity_text=equity_text,
+                social_insurance=social_insurance,
+                location=location,
+                work_hours=work_hours,
+                role_duties=role_duties,
+                reporting=reporting,
+                growth=growth,
+                restrictive_clauses=restrictive_clauses,
+                risks=risks,
+                pending_confirmations=pending_confirmations,
+                received_date=received_date,
+                reply_deadline=reply_deadline,
+                status=status,
+                analysis_summary=analysis_summary,
+                notes=notes,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @server.tool(annotations=READ_ONLY)
+    def get_offer(offer_id: str) -> dict[str, Any]:
+        """按 offer_id 读取 Offer 完整记录。"""
+        return call(lambda: services.get_offer(ws, offer_id))
+
+    @server.tool(annotations=READ_ONLY)
+    def compare_offers(
+        offer_ids: list[str] | None = None,
+        application_id: str = "",
+        include_analysis: bool = True,
+    ) -> dict[str, Any]:
+        """并排比较已保存的 Offer（不传 offer_ids 时取该投递的全部 Offer，都不传时取最近 20 条）。
+        只做确定性税前算术：固定年薪 = base_monthly × fixed_months，年度现金 = 固定年薪 + 情景浮动；
+        不排名、不打分、不折算股权；分析结论读取 analysis_summary。"""
+        return call(
+            lambda: services.compare_offers(
+                ws, offer_ids=offer_ids, application_id=application_id, include_analysis=include_analysis
+            )
+        )
+
+    # -- risk records ------------------------------------------------------
+
+    @server.tool(annotations=WRITE)
+    def save_risk_record(
+        target_type: str,
+        signal: str,
+        target_id: str = "",
+        evidence: str = "",
+        source_url: str = "",
+        level: str = "未知",
+        verification_status: str = "待核查",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """保存一条招聘风险信号（不直接定性为诈骗或违法，只记录信号、证据与核查状态）。
+        target_type: job/application/offer/company/other（前三种必须带已存在的 target_id）；
+        level: 未知/低/中/高；verification_status: 待核查/需要核实/已核实/无法核实。"""
+        return call(
+            lambda: services.save_risk_record(
+                ws,
+                target_type=target_type,
+                target_id=target_id,
+                signal=signal,
+                evidence=evidence,
+                source_url=source_url,
+                level=level,
+                verification_status=verification_status,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @server.tool(annotations=READ_ONLY)
+    def list_risk_records(
+        target_type: str = "",
+        target_id: str = "",
+        level: str = "",
+        verification_status: str = "",
+        disposal_status: str = "",
+        query: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """按对象、等级、核查状态、处置状态或关键词列出风险记录（含证据与处置内容）。"""
+        return call(
+            lambda: services.list_risk_records(
+                ws,
+                target_type=target_type,
+                target_id=target_id,
+                level=level,
+                verification_status=verification_status,
+                disposal_status=disposal_status,
+                query=query,
+                limit=limit,
+            )
+        )
+
+    @server.tool(annotations=WRITE)
+    def update_risk_resolution(
+        risk_id: str,
+        disposal_status: str | None = None,
+        resolution: str | None = None,
+        verification_status: str | None = None,
+        resolved_at: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """更新风险记录的处置结果。disposal_status: 未处理/跟进中/已处置/已忽略；
+        标记为已处置/已忽略且未传 resolved_at 时自动记当天日期，重新打开时清空。"""
+        return call(
+            lambda: services.update_risk_resolution(
+                ws,
+                risk_id,
+                disposal_status=disposal_status,
+                resolution=resolution,
+                verification_status=verification_status,
+                resolved_at=resolved_at,
+                idempotency_key=idempotency_key,
+            )
+        )
+
     # -- applications & events --------------------------------------------
 
     @server.tool(annotations=WRITE)
@@ -394,6 +710,27 @@ def create_server(workspace_path: str | Path | None = None, name: str = "jobseek
     def list_application_events(application_id: str, limit: int = 50) -> dict[str, Any]:
         """列出某条投递记录的事件历史。"""
         return call(lambda: services.list_application_events(ws, application_id, limit=limit))
+
+    # -- local search & summary -------------------------------------------
+
+    @server.tool(annotations=READ_ONLY)
+    def search_workspace(
+        query: str,
+        object_types: list[str] | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """在工作区全部记录中做关键词检索（返回短摘要片段，不返回全文）。
+        object_types 可选：evidence, jobs, job_assessments, resume_versions, applications,
+        interview_sessions, interview_reviews, assignments, offers, risk_records；不传则全部。"""
+        return call(
+            lambda: services.search_workspace(ws, query=query, object_types=object_types, limit=limit)
+        )
+
+    @server.tool(annotations=READ_ONLY)
+    def get_workspace_summary(days: int = 7) -> dict[str, Any]:
+        """汇总工作区：各类数量、投递状态分布、未来 days 天内到期的跟进/面试/面试作业、
+        待决 Offer 与未处理风险信号。只读汇总，不做判断。"""
+        return call(lambda: services.get_workspace_summary(ws, days=days))
 
     # -- import / export ---------------------------------------------------
 

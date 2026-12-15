@@ -8,6 +8,7 @@ request leaves nothing behind.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import hashlib
 import json
 import sqlite3
@@ -18,11 +19,22 @@ from .profile_md import diff_profiles, parse_profile_markdown, render_profile_ma
 from .schemas import (
     APPLICATION_FIELDS,
     APPLICATION_SUMMARY_FIELDS,
+    MAX_TEXT,
+    RISK_DISPOSAL_STATUSES,
+    RISK_LEVELS,
+    RISK_TARGET_TYPES,
+    RISK_VERIFICATION_STATUSES,
+    SEARCH_OBJECT_TYPES,
+    AssignmentIn,
     CandidateProfile,
     EvidenceIn,
+    InterviewReviewIn,
+    InterviewSessionIn,
     JobAssessmentIn,
     JobIn,
+    OfferIn,
     ResumeIn,
+    RiskRecordIn,
     apply_profile_patch,
     validate_application_patch,
 )
@@ -93,6 +105,31 @@ def _require_resume(conn: sqlite3.Connection, resume_id: str) -> None:
     row = conn.execute("SELECT resume_id FROM resume_versions WHERE resume_id = ?", (resume_id,)).fetchone()
     if row is None:
         raise McpToolError(NOT_FOUND, "关联的简历版本不存在。")
+
+
+def _validate_model(model_cls: Any, message: str, **data: Any) -> Any:
+    try:
+        return model_cls(**data)
+    except McpToolError:
+        raise
+    except Exception as exc:  # pydantic.ValidationError and friends
+        raise McpToolError(VALIDATION_ERROR, message) from exc
+
+
+def _check_filter(value: str, allowed: tuple[str, ...], field: str) -> str:
+    if value and value not in allowed:
+        raise McpToolError(VALIDATION_ERROR, f"字段 {field} 的值不在允许范围内：{', '.join(allowed)}")
+    return value
+
+
+def _require_application(conn: sqlite3.Connection, application_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT application_id, company, role FROM applications WHERE application_id = ?",
+        (application_id,),
+    ).fetchone()
+    if row is None:
+        raise McpToolError(NOT_FOUND, "关联的投递记录不存在。")
+    return row
 
 
 # ---------------------------------------------------------------------------
@@ -1048,6 +1085,1288 @@ def list_application_events(ws: Workspace, application_id: str, limit: int = 50)
             (application_id, limit),
         ).fetchall()
     return {"items": [dict(r) for r in rows], "count": len(rows)}
+
+
+# ---------------------------------------------------------------------------
+# interviews & reviews
+# ---------------------------------------------------------------------------
+
+_REVIEW_LIST_FIELDS: tuple[str, ...] = (
+    "strengths",
+    "evidence_gaps",
+    "knowledge_gaps",
+    "structure_issues",
+    "company_insights",
+    "hr_followups",
+    "next_actions",
+    "practice_questions",
+)
+
+
+def _review_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    record = dict(row)
+    for name in _REVIEW_LIST_FIELDS:
+        record[name] = json.loads(record.pop(name + "_json"))
+    return record
+
+
+def _session_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    record = dict(row)
+    record["questions"] = json.loads(record.pop("questions_json"))
+    return record
+
+
+def _normalize_questions(raw: Any) -> list[Any]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise McpToolError(VALIDATION_ERROR, "questions 必须是数组，元素为对象或字符串。")
+    normalized: list[Any] = []
+    for item in raw:
+        if isinstance(item, str):
+            normalized.append({"question": item})
+        else:
+            normalized.append(item)
+    return normalized
+
+
+def save_interview_session(
+    ws: Workspace,
+    application_id: str,
+    round: str | None = None,
+    scheduled_date: str | None = None,
+    interview_format: str | None = None,
+    interviewer: str | None = None,
+    status: str | None = None,
+    outcome: str | None = None,
+    questions: list[Any] | None = None,
+    prep_notes: str | None = None,
+    notes: str | None = None,
+    session_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Create or update an interview session.
+
+    Omitted (None) fields keep their stored value on update. ``round`` is
+    required when creating a session. ``questions`` accepts objects
+    ``{question, answer, follow_up, improvement}`` or plain question strings.
+    """
+    tool = "save_interview_session"
+    with ws.writer() as conn:
+        cached = _get_idempotent(conn, tool, idempotency_key)
+        if cached is not None:
+            cached["idempotent_replay"] = True
+            return cached
+        existing = None
+        if session_id:
+            existing = conn.execute("SELECT * FROM interview_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if existing is None:
+                raise McpToolError(NOT_FOUND, "未找到该面试记录。")
+            if existing["application_id"] != application_id:
+                raise McpToolError(VALIDATION_ERROR, "更新面试记录时不能更换关联的投递记录。")
+        _require_application(conn, application_id)
+        base: dict[str, Any] = {}
+        if existing is not None:
+            base = {
+                "round": existing["round"],
+                "scheduled_date": existing["scheduled_date"],
+                "interview_format": existing["interview_format"],
+                "interviewer": existing["interviewer"],
+                "status": existing["status"],
+                "outcome": existing["outcome"],
+                "questions": json.loads(existing["questions_json"]),
+                "prep_notes": existing["prep_notes"],
+                "notes": existing["notes"],
+            }
+        defaults: dict[str, Any] = {
+            "scheduled_date": "",
+            "interview_format": "",
+            "interviewer": "",
+            "status": "准备中",
+            "outcome": "待定",
+            "questions": [],
+            "prep_notes": "",
+            "notes": "",
+        }
+        provided = {
+            "scheduled_date": scheduled_date,
+            "interview_format": interview_format,
+            "interviewer": interviewer,
+            "status": status,
+            "outcome": outcome,
+            "prep_notes": prep_notes,
+            "notes": notes,
+        }
+        fields: dict[str, Any] = {}
+        for key in defaults:
+            if key == "questions":
+                fields[key] = _normalize_questions(questions) if questions is not None else base.get(key, [])
+            elif provided[key] is not None:
+                fields[key] = provided[key]
+            else:
+                fields[key] = base.get(key, defaults[key])
+        round_value = round if round is not None else base.get("round", "")
+        model = _validate_model(
+            InterviewSessionIn,
+            "面试记录字段校验失败：请检查 round（新建时必填）、status、outcome、questions 的取值与长度。",
+            application_id=application_id,
+            round=round_value,
+            **fields,
+        )
+        now = utc_now()
+        created = existing is None
+        if created:
+            resolved_id = session_id or new_id("itv")
+            conn.execute(
+                "INSERT INTO interview_sessions(session_id, application_id, round, scheduled_date, interview_format, "
+                "interviewer, status, outcome, questions_json, prep_notes, notes, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    resolved_id,
+                    model.application_id,
+                    model.round,
+                    model.scheduled_date,
+                    model.interview_format,
+                    model.interviewer,
+                    model.status,
+                    model.outcome,
+                    json.dumps([q.model_dump() for q in model.questions], ensure_ascii=False),
+                    model.prep_notes,
+                    model.notes,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            resolved_id = session_id or ""
+            conn.execute(
+                "UPDATE interview_sessions SET round = ?, scheduled_date = ?, interview_format = ?, interviewer = ?, "
+                "status = ?, outcome = ?, questions_json = ?, prep_notes = ?, notes = ?, updated_at = ? "
+                "WHERE session_id = ?",
+                (
+                    model.round,
+                    model.scheduled_date,
+                    model.interview_format,
+                    model.interviewer,
+                    model.status,
+                    model.outcome,
+                    json.dumps([q.model_dump() for q in model.questions], ensure_ascii=False),
+                    model.prep_notes,
+                    model.notes,
+                    now,
+                    resolved_id,
+                ),
+            )
+        _audit(conn, "interview_session", resolved_id, "create" if created else "update", "%s | %s" % (one_line(model.round, 40), model.status))
+        result: dict[str, Any] = {
+            "session_id": resolved_id,
+            "application_id": model.application_id,
+            "round": model.round,
+            "status": model.status,
+            "outcome": model.outcome,
+            "created": created,
+            "updated_at": now,
+            "idempotent_replay": False,
+        }
+        _put_idempotent(conn, tool, idempotency_key, result)
+        return result
+
+
+def get_interview_session(ws: Workspace, session_id: str) -> dict[str, Any]:
+    with ws.reader() as conn:
+        row = conn.execute(
+            "SELECT s.*, a.company, a.role FROM interview_sessions s "
+            "JOIN applications a ON a.application_id = s.application_id WHERE s.session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            raise McpToolError(NOT_FOUND, "未找到该面试记录。")
+        review = conn.execute("SELECT * FROM interview_reviews WHERE session_id = ?", (session_id,)).fetchone()
+    record = _session_from_row(row)
+    record["review"] = _review_from_row(review) if review is not None else None
+    return record
+
+
+def save_interview_review(
+    ws: Workspace,
+    session_id: str,
+    summary: str | None = None,
+    strengths: list[str] | None = None,
+    evidence_gaps: list[str] | None = None,
+    knowledge_gaps: list[str] | None = None,
+    structure_issues: list[str] | None = None,
+    company_insights: list[str] | None = None,
+    hr_followups: list[str] | None = None,
+    next_actions: list[str] | None = None,
+    practice_questions: list[str] | None = None,
+    follow_up_date: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Save or replace the single review attached to an interview session."""
+    tool = "save_interview_review"
+    provided_lists = {
+        "strengths": strengths,
+        "evidence_gaps": evidence_gaps,
+        "knowledge_gaps": knowledge_gaps,
+        "structure_issues": structure_issues,
+        "company_insights": company_insights,
+        "hr_followups": hr_followups,
+        "next_actions": next_actions,
+        "practice_questions": practice_questions,
+    }
+    with ws.writer() as conn:
+        cached = _get_idempotent(conn, tool, idempotency_key)
+        if cached is not None:
+            cached["idempotent_replay"] = True
+            return cached
+        session = conn.execute(
+            "SELECT session_id FROM interview_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if session is None:
+            raise McpToolError(NOT_FOUND, "未找到该面试记录。")
+        existing = conn.execute("SELECT * FROM interview_reviews WHERE session_id = ?", (session_id,)).fetchone()
+        base = _review_from_row(existing) if existing is not None else {}
+        data: dict[str, Any] = {
+            "summary": summary if summary is not None else base.get("summary", ""),
+            "follow_up_date": follow_up_date if follow_up_date is not None else base.get("follow_up_date", ""),
+        }
+        for name in _REVIEW_LIST_FIELDS:
+            data[name] = provided_lists[name] if provided_lists[name] is not None else base.get(name, [])
+        model = _validate_model(
+            InterviewReviewIn,
+            "面试复盘字段校验失败：请检查各复盘列表的格式、项数与长度。",
+            **data,
+        )
+        now = utc_now()
+        list_json = {name: json.dumps(getattr(model, name), ensure_ascii=False) for name in _REVIEW_LIST_FIELDS}
+        created = existing is None
+        if created:
+            review_id = new_id("rev")
+            conn.execute(
+                "INSERT INTO interview_reviews(review_id, session_id, summary, strengths_json, evidence_gaps_json, "
+                "knowledge_gaps_json, structure_issues_json, company_insights_json, hr_followups_json, "
+                "next_actions_json, practice_questions_json, follow_up_date, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    review_id,
+                    session_id,
+                    model.summary,
+                    list_json["strengths"],
+                    list_json["evidence_gaps"],
+                    list_json["knowledge_gaps"],
+                    list_json["structure_issues"],
+                    list_json["company_insights"],
+                    list_json["hr_followups"],
+                    list_json["next_actions"],
+                    list_json["practice_questions"],
+                    model.follow_up_date,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            review_id = existing["review_id"]
+            conn.execute(
+                "UPDATE interview_reviews SET summary = ?, strengths_json = ?, evidence_gaps_json = ?, "
+                "knowledge_gaps_json = ?, structure_issues_json = ?, company_insights_json = ?, hr_followups_json = ?, "
+                "next_actions_json = ?, practice_questions_json = ?, follow_up_date = ?, updated_at = ? "
+                "WHERE review_id = ?",
+                (
+                    model.summary,
+                    list_json["strengths"],
+                    list_json["evidence_gaps"],
+                    list_json["knowledge_gaps"],
+                    list_json["structure_issues"],
+                    list_json["company_insights"],
+                    list_json["hr_followups"],
+                    list_json["next_actions"],
+                    list_json["practice_questions"],
+                    model.follow_up_date,
+                    now,
+                    review_id,
+                ),
+            )
+        _audit(conn, "interview_review", review_id, "create" if created else "update", "session: " + session_id)
+        result: dict[str, Any] = {
+            "review_id": review_id,
+            "session_id": session_id,
+            "created": created,
+            "follow_up_date": model.follow_up_date,
+            "updated_at": now,
+            "idempotent_replay": False,
+        }
+        _put_idempotent(conn, tool, idempotency_key, result)
+        return result
+
+
+def list_interview_sessions(
+    ws: Workspace,
+    application_id: str = "",
+    status: str = "",
+    outcome: str = "",
+    query: str = "",
+    limit: int = 20,
+) -> dict[str, Any]:
+    limit = _clamp_limit(limit, default=20, maximum=100)
+    sql = (
+        "SELECT s.session_id, s.application_id, a.company, a.role, s.round, s.scheduled_date, s.interview_format, "
+        "s.interviewer, s.status, s.outcome, s.questions_json, "
+        "CASE WHEN r.review_id IS NULL THEN 0 ELSE 1 END AS has_review, "
+        "COALESCE(r.follow_up_date, '') AS follow_up_date, s.updated_at "
+        "FROM interview_sessions s "
+        "JOIN applications a ON a.application_id = s.application_id "
+        "LEFT JOIN interview_reviews r ON r.session_id = s.session_id WHERE 1=1"
+    )
+    params: list[Any] = []
+    if application_id:
+        sql += " AND s.application_id = ?"
+        params.append(application_id)
+    if status:
+        sql += " AND s.status = ?"
+        params.append(status)
+    if outcome:
+        sql += " AND s.outcome = ?"
+        params.append(outcome)
+    if query:
+        sql += " AND (s.round LIKE ? OR s.interviewer LIKE ? OR s.notes LIKE ?)"
+        like = "%" + query + "%"
+        params.extend([like, like, like])
+    sql += " ORDER BY s.scheduled_date DESC, s.created_at DESC LIMIT ?"
+    params.append(limit)
+    with ws.reader() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["question_count"] = len(json.loads(item.pop("questions_json") or "[]"))
+        items.append(item)
+    return {"items": items, "count": len(items)}
+
+
+# ---------------------------------------------------------------------------
+# take-home assignments
+# ---------------------------------------------------------------------------
+
+_ASSIGNMENT_STRING_FIELDS: tuple[str, ...] = (
+    "title",
+    "requirements",
+    "rules",
+    "deadline",
+    "estimated_hours",
+    "status",
+    "notes",
+)
+_ASSIGNMENT_LIST_FIELDS: tuple[str, ...] = ("deliverables", "ip_risks")
+_ASSIGNMENT_PATCH_FIELDS: tuple[str, ...] = _ASSIGNMENT_STRING_FIELDS + _ASSIGNMENT_LIST_FIELDS
+
+
+def _assignment_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    record = dict(row)
+    record["deliverables"] = json.loads(record.pop("deliverables_json") or "[]")
+    record["ip_risks"] = json.loads(record.pop("ip_risks_json") or "[]")
+    return record
+
+
+def save_assignment(
+    ws: Workspace,
+    application_id: str,
+    title: str,
+    requirements: str = "",
+    rules: str = "",
+    deadline: str = "",
+    estimated_hours: str = "",
+    deliverables: list[str] | None = None,
+    ip_risks: list[str] | None = None,
+    status: str = "待评估",
+    notes: str = "",
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    tool = "save_assignment"
+    model = _validate_model(
+        AssignmentIn,
+        "面试作业字段校验失败：请检查 status、deliverables、ip_risks 与必填项。",
+        application_id=application_id,
+        title=title,
+        requirements=requirements,
+        rules=rules,
+        deadline=deadline,
+        estimated_hours=estimated_hours,
+        deliverables=deliverables or [],
+        ip_risks=ip_risks or [],
+        status=status,
+        notes=notes,
+    )
+    with ws.writer() as conn:
+        cached = _get_idempotent(conn, tool, idempotency_key)
+        if cached is not None:
+            cached["idempotent_replay"] = True
+            return cached
+        _require_application(conn, model.application_id)
+        task_id = new_id("task")
+        now = utc_now()
+        conn.execute(
+            "INSERT INTO assignments(task_id, application_id, title, requirements, rules, deadline, estimated_hours, "
+            "deliverables_json, ip_risks_json, status, notes, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                model.application_id,
+                model.title,
+                model.requirements,
+                model.rules,
+                model.deadline,
+                model.estimated_hours,
+                json.dumps(model.deliverables, ensure_ascii=False),
+                json.dumps(model.ip_risks, ensure_ascii=False),
+                model.status,
+                model.notes,
+                now,
+                now,
+            ),
+        )
+        _audit(conn, "assignment", task_id, "create", one_line(model.title, 60) + " | " + model.status)
+        result: dict[str, Any] = {
+            "task_id": task_id,
+            "application_id": model.application_id,
+            "title": model.title,
+            "status": model.status,
+            "created_at": now,
+            "idempotent_replay": False,
+        }
+        _put_idempotent(conn, tool, idempotency_key, result)
+        return result
+
+
+def update_assignment(
+    ws: Workspace,
+    task_id: str,
+    patch: dict[str, Any],
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    tool = "update_assignment"
+    if not isinstance(patch, dict) or not patch:
+        raise McpToolError(VALIDATION_ERROR, "patch 必须是非空对象。")
+    unknown = sorted(set(patch) - set(_ASSIGNMENT_PATCH_FIELDS))
+    if unknown:
+        raise McpToolError(VALIDATION_ERROR, "不允许修改的字段：" + ", ".join(unknown))
+    for key, value in patch.items():
+        if key in _ASSIGNMENT_LIST_FIELDS:
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise McpToolError(VALIDATION_ERROR, f"字段 {key} 必须是字符串数组。")
+        elif not isinstance(value, str):
+            raise McpToolError(VALIDATION_ERROR, f"字段 {key} 必须是字符串。")
+    with ws.writer() as conn:
+        cached = _get_idempotent(conn, tool, idempotency_key)
+        if cached is not None:
+            cached["idempotent_replay"] = True
+            return cached
+        existing = conn.execute("SELECT * FROM assignments WHERE task_id = ?", (task_id,)).fetchone()
+        if existing is None:
+            raise McpToolError(NOT_FOUND, "未找到该面试作业记录。")
+        current = _assignment_from_row(existing)
+        merged = {key: current.get(key, "") for key in _ASSIGNMENT_STRING_FIELDS}
+        merged["deliverables"] = current["deliverables"]
+        merged["ip_risks"] = current["ip_risks"]
+        merged["application_id"] = current["application_id"]
+        merged.update(patch)
+        model = _validate_model(
+            AssignmentIn,
+            "面试作业字段校验失败：请检查 status、deliverables、ip_risks 与必填项。",
+            **merged,
+        )
+        now = utc_now()
+        conn.execute(
+            "UPDATE assignments SET title = ?, requirements = ?, rules = ?, deadline = ?, estimated_hours = ?, "
+            "deliverables_json = ?, ip_risks_json = ?, status = ?, notes = ?, updated_at = ? WHERE task_id = ?",
+            (
+                model.title,
+                model.requirements,
+                model.rules,
+                model.deadline,
+                model.estimated_hours,
+                json.dumps(model.deliverables, ensure_ascii=False),
+                json.dumps(model.ip_risks, ensure_ascii=False),
+                model.status,
+                model.notes,
+                now,
+                task_id,
+            ),
+        )
+        _audit(conn, "assignment", task_id, "update", "fields: " + ", ".join(sorted(patch)))
+        row = conn.execute("SELECT * FROM assignments WHERE task_id = ?", (task_id,)).fetchone()
+        result: dict[str, Any] = {"assignment": _assignment_from_row(row), "idempotent_replay": False}
+        _put_idempotent(conn, tool, idempotency_key, result)
+        return result
+
+
+def get_assignment(ws: Workspace, task_id: str) -> dict[str, Any]:
+    with ws.reader() as conn:
+        row = conn.execute(
+            "SELECT t.*, a.company, a.role FROM assignments t "
+            "JOIN applications a ON a.application_id = t.application_id WHERE t.task_id = ?",
+            (task_id,),
+        ).fetchone()
+    if row is None:
+        raise McpToolError(NOT_FOUND, "未找到该面试作业记录。")
+    return _assignment_from_row(row)
+
+
+# ---------------------------------------------------------------------------
+# offers & compensation
+# ---------------------------------------------------------------------------
+
+
+def _offer_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    record = dict(row)
+    record["pending_confirmations"] = json.loads(record.pop("pending_confirmations_json") or "[]")
+    return record
+
+
+def save_offer(
+    ws: Workspace,
+    application_id: str,
+    offer_id: str | None = None,
+    contract_entity: str | None = None,
+    source_type: str | None = None,
+    base_monthly: float | None = None,
+    fixed_months: float | None = None,
+    probation_monthly: float | None = None,
+    probation_months: float | None = None,
+    bonus_conservative: float | None = None,
+    bonus_neutral: float | None = None,
+    bonus_optimistic: float | None = None,
+    equity_text: str | None = None,
+    social_insurance: str | None = None,
+    location: str | None = None,
+    work_hours: str | None = None,
+    role_duties: str | None = None,
+    reporting: str | None = None,
+    growth: str | None = None,
+    restrictive_clauses: str | None = None,
+    risks: str | None = None,
+    pending_confirmations: list[str] | None = None,
+    received_date: str | None = None,
+    reply_deadline: str | None = None,
+    status: str | None = None,
+    analysis_summary: str | None = None,
+    notes: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Create an offer record, or update one when ``offer_id`` is given.
+
+    Omitted (None) fields keep their stored value on update. Amounts are in
+    CNY and pre-tax; equity is recorded as text and never converted to cash.
+    """
+    tool = "save_offer"
+    provided = {
+        "contract_entity": contract_entity,
+        "source_type": source_type,
+        "base_monthly": base_monthly,
+        "fixed_months": fixed_months,
+        "probation_monthly": probation_monthly,
+        "probation_months": probation_months,
+        "bonus_conservative": bonus_conservative,
+        "bonus_neutral": bonus_neutral,
+        "bonus_optimistic": bonus_optimistic,
+        "equity_text": equity_text,
+        "social_insurance": social_insurance,
+        "location": location,
+        "work_hours": work_hours,
+        "role_duties": role_duties,
+        "reporting": reporting,
+        "growth": growth,
+        "restrictive_clauses": restrictive_clauses,
+        "risks": risks,
+        "received_date": received_date,
+        "reply_deadline": reply_deadline,
+        "status": status,
+        "analysis_summary": analysis_summary,
+        "notes": notes,
+    }
+    with ws.writer() as conn:
+        cached = _get_idempotent(conn, tool, idempotency_key)
+        if cached is not None:
+            cached["idempotent_replay"] = True
+            return cached
+        existing = None
+        if offer_id:
+            existing = conn.execute("SELECT * FROM offers WHERE offer_id = ?", (offer_id,)).fetchone()
+            if existing is None:
+                raise McpToolError(NOT_FOUND, "未找到该 Offer 记录。")
+            if existing["application_id"] != application_id:
+                raise McpToolError(VALIDATION_ERROR, "更新 Offer 时不能更换关联的投递记录。")
+        _require_application(conn, application_id)
+        defaults: dict[str, Any] = {
+            "contract_entity": "",
+            "source_type": "待核实",
+            "base_monthly": None,
+            "fixed_months": 12,
+            "probation_monthly": None,
+            "probation_months": 0,
+            "bonus_conservative": 0,
+            "bonus_neutral": 0,
+            "bonus_optimistic": 0,
+            "equity_text": "",
+            "social_insurance": "",
+            "location": "",
+            "work_hours": "",
+            "role_duties": "",
+            "reporting": "",
+            "growth": "",
+            "restrictive_clauses": "",
+            "risks": "",
+            "received_date": "",
+            "reply_deadline": "",
+            "status": "已收到",
+            "analysis_summary": "",
+            "notes": "",
+        }
+        data: dict[str, Any] = {}
+        for key, value in provided.items():
+            if value is not None:
+                data[key] = value
+            elif existing is not None:
+                data[key] = existing[key]
+            else:
+                data[key] = defaults[key]
+        if pending_confirmations is not None:
+            data["pending_confirmations"] = pending_confirmations
+        elif existing is not None:
+            data["pending_confirmations"] = json.loads(existing["pending_confirmations_json"] or "[]")
+        else:
+            data["pending_confirmations"] = []
+        model = _validate_model(
+            OfferIn,
+            "Offer 字段校验失败：请检查 status、source_type、金额与月数的取值范围。",
+            application_id=application_id,
+            **data,
+        )
+        now = utc_now()
+        created = existing is None
+        if created:
+            resolved_id = offer_id or new_id("offer")
+            conn.execute(
+                "INSERT INTO offers(offer_id, application_id, contract_entity, source_type, base_monthly, fixed_months, "
+                "probation_monthly, probation_months, bonus_conservative, bonus_neutral, bonus_optimistic, equity_text, "
+                "social_insurance, location, work_hours, role_duties, reporting, growth, restrictive_clauses, risks, "
+                "pending_confirmations_json, received_date, reply_deadline, status, analysis_summary, notes, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    resolved_id,
+                    model.application_id,
+                    model.contract_entity,
+                    model.source_type,
+                    model.base_monthly,
+                    model.fixed_months,
+                    model.probation_monthly,
+                    model.probation_months,
+                    model.bonus_conservative,
+                    model.bonus_neutral,
+                    model.bonus_optimistic,
+                    model.equity_text,
+                    model.social_insurance,
+                    model.location,
+                    model.work_hours,
+                    model.role_duties,
+                    model.reporting,
+                    model.growth,
+                    model.restrictive_clauses,
+                    model.risks,
+                    json.dumps(model.pending_confirmations, ensure_ascii=False),
+                    model.received_date,
+                    model.reply_deadline,
+                    model.status,
+                    model.analysis_summary,
+                    model.notes,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            resolved_id = offer_id or ""
+            conn.execute(
+                "UPDATE offers SET contract_entity = ?, source_type = ?, base_monthly = ?, fixed_months = ?, "
+                "probation_monthly = ?, probation_months = ?, bonus_conservative = ?, bonus_neutral = ?, "
+                "bonus_optimistic = ?, equity_text = ?, social_insurance = ?, location = ?, work_hours = ?, "
+                "role_duties = ?, reporting = ?, growth = ?, restrictive_clauses = ?, risks = ?, "
+                "pending_confirmations_json = ?, received_date = ?, reply_deadline = ?, status = ?, "
+                "analysis_summary = ?, notes = ?, updated_at = ? WHERE offer_id = ?",
+                (
+                    model.contract_entity,
+                    model.source_type,
+                    model.base_monthly,
+                    model.fixed_months,
+                    model.probation_monthly,
+                    model.probation_months,
+                    model.bonus_conservative,
+                    model.bonus_neutral,
+                    model.bonus_optimistic,
+                    model.equity_text,
+                    model.social_insurance,
+                    model.location,
+                    model.work_hours,
+                    model.role_duties,
+                    model.reporting,
+                    model.growth,
+                    model.restrictive_clauses,
+                    model.risks,
+                    json.dumps(model.pending_confirmations, ensure_ascii=False),
+                    model.received_date,
+                    model.reply_deadline,
+                    model.status,
+                    model.analysis_summary,
+                    model.notes,
+                    now,
+                    resolved_id,
+                ),
+            )
+        _audit(conn, "offer", resolved_id, "create" if created else "update", "status: " + model.status)
+        result: dict[str, Any] = {
+            "offer_id": resolved_id,
+            "application_id": model.application_id,
+            "status": model.status,
+            "created": created,
+            "updated_at": now,
+            "idempotent_replay": False,
+        }
+        _put_idempotent(conn, tool, idempotency_key, result)
+        return result
+
+
+def get_offer(ws: Workspace, offer_id: str) -> dict[str, Any]:
+    with ws.reader() as conn:
+        row = conn.execute(
+            "SELECT o.*, a.company, a.role FROM offers o "
+            "JOIN applications a ON a.application_id = o.application_id WHERE o.offer_id = ?",
+            (offer_id,),
+        ).fetchone()
+    if row is None:
+        raise McpToolError(NOT_FOUND, "未找到该 Offer 记录。")
+    return _offer_from_row(row)
+
+
+def compare_offers(
+    ws: Workspace,
+    offer_ids: list[str] | None = None,
+    application_id: str = "",
+    include_analysis: bool = True,
+) -> dict[str, Any]:
+    """Side-by-side view of saved offers plus deterministic pre-tax arithmetic.
+
+    No ranking, scoring or recommendation is produced: annual cash is simply
+    ``base_monthly * fixed_months + bonus_<scenario>``; equity is never
+    converted. Decision reasoning stays in each offer's ``analysis_summary``.
+    """
+    include_analysis = _as_bool(include_analysis, "include_analysis")
+    base_sql = (
+        "SELECT o.*, a.company, a.role FROM offers o "
+        "JOIN applications a ON a.application_id = o.application_id "
+    )
+    with ws.reader() as conn:
+        if offer_ids is not None:
+            if not isinstance(offer_ids, list) or not all(isinstance(x, str) and x for x in offer_ids):
+                raise McpToolError(VALIDATION_ERROR, "offer_ids 必须是非空的 offer_id 字符串数组。")
+            ids = list(dict.fromkeys(offer_ids))
+            if not ids:
+                rows = []
+            else:
+                placeholders = ", ".join("?" for _ in ids)
+                fetched = conn.execute(base_sql + f"WHERE o.offer_id IN ({placeholders})", ids).fetchall()
+                by_id = {r["offer_id"]: r for r in fetched}
+                missing = [i for i in ids if i not in by_id]
+                if missing:
+                    raise McpToolError(NOT_FOUND, "未找到以下 Offer 记录：" + ", ".join(missing[:10]))
+                rows = [by_id[i] for i in ids]
+        elif application_id:
+            _require_application(conn, application_id)
+            rows = conn.execute(base_sql + "WHERE o.application_id = ? ORDER BY o.created_at", (application_id,)).fetchall()
+        else:
+            rows = conn.execute(base_sql + "ORDER BY o.created_at DESC LIMIT 20").fetchall()
+    entries: list[dict[str, Any]] = []
+    keys = (
+        "offer_id",
+        "application_id",
+        "company",
+        "role",
+        "contract_entity",
+        "source_type",
+        "status",
+        "base_monthly",
+        "fixed_months",
+        "probation_monthly",
+        "probation_months",
+        "bonus_conservative",
+        "bonus_neutral",
+        "bonus_optimistic",
+        "equity_text",
+        "social_insurance",
+        "location",
+        "work_hours",
+        "role_duties",
+        "reporting",
+        "growth",
+        "restrictive_clauses",
+        "risks",
+        "pending_confirmations",
+        "received_date",
+        "reply_deadline",
+        "updated_at",
+        "analysis_summary",
+    )
+    for row in rows:
+        record = _offer_from_row(row)
+        base_monthly = record["base_monthly"]
+        fixed_months = record["fixed_months"]
+        fixed_annual = round(base_monthly * fixed_months, 2) if base_monthly is not None else None
+        annual_cash = None
+        if fixed_annual is not None:
+            annual_cash = {
+                "conservative": round(fixed_annual + record["bonus_conservative"], 2),
+                "neutral": round(fixed_annual + record["bonus_neutral"], 2),
+                "optimistic": round(fixed_annual + record["bonus_optimistic"], 2),
+            }
+        entry = {key: record.get(key) for key in keys}
+        if not include_analysis:
+            entry.pop("analysis_summary", None)
+        entry["fixed_annual"] = fixed_annual
+        entry["annual_cash"] = annual_cash
+        missing: list[str] = []
+        if base_monthly is None:
+            missing.append("base_monthly")
+        if not record["contract_entity"]:
+            missing.append("contract_entity")
+        if not record["reply_deadline"]:
+            missing.append("reply_deadline")
+        entry["missing_fields"] = missing
+        entries.append(entry)
+    return {
+        "items": entries,
+        "count": len(entries),
+        "currency": "CNY",
+        "tax_basis": "税前；固定年薪 = base_monthly × fixed_months，年度现金 = 固定年薪 + 对应情景浮动；未计税、未折算股权/期权",
+        "disclaimer": "仅为确定性算术汇总，不构成决策建议；是否接受由用户决定，分析结论由 Skill/Host 写入 analysis_summary。",
+    }
+
+
+# ---------------------------------------------------------------------------
+# risk records
+# ---------------------------------------------------------------------------
+
+
+def _risk_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    return dict(row)
+
+
+def save_risk_record(
+    ws: Workspace,
+    target_type: str,
+    target_id: str = "",
+    signal: str = "",
+    evidence: str = "",
+    source_url: str = "",
+    level: str = "未知",
+    verification_status: str = "待核查",
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    tool = "save_risk_record"
+    model = _validate_model(
+        RiskRecordIn,
+        "风险记录字段校验失败：请检查 target_type、level、verification_status 与 signal。",
+        target_type=target_type,
+        target_id=target_id,
+        signal=signal,
+        evidence=evidence,
+        source_url=source_url,
+        level=level,
+        verification_status=verification_status,
+    )
+    targets = {"job": ("jobs", "job_id"), "application": ("applications", "application_id"), "offer": ("offers", "offer_id")}
+    with ws.writer() as conn:
+        cached = _get_idempotent(conn, tool, idempotency_key)
+        if cached is not None:
+            cached["idempotent_replay"] = True
+            return cached
+        if model.target_type in targets:
+            if not model.target_id:
+                raise McpToolError(VALIDATION_ERROR, f"target_type={model.target_type} 时 target_id 必填。")
+            table, column = targets[model.target_type]
+            exists = conn.execute(f"SELECT 1 FROM {table} WHERE {column} = ?", (model.target_id,)).fetchone()
+            if exists is None:
+                raise McpToolError(NOT_FOUND, "关联对象不存在，无法记录风险信号。")
+        risk_id = new_id("risk")
+        now = utc_now()
+        conn.execute(
+            "INSERT INTO risk_records(risk_id, target_type, target_id, signal, evidence, source_url, level, "
+            "verification_status, disposal_status, resolution, resolved_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '未处理', '', '', ?, ?)",
+            (
+                risk_id,
+                model.target_type,
+                model.target_id,
+                model.signal,
+                model.evidence,
+                model.source_url,
+                model.level,
+                model.verification_status,
+                now,
+                now,
+            ),
+        )
+        _audit(conn, "risk_record", risk_id, "create", "%s | %s" % (model.target_type, one_line(model.signal, 60)))
+        result: dict[str, Any] = {
+            "risk_id": risk_id,
+            "target_type": model.target_type,
+            "target_id": model.target_id,
+            "level": model.level,
+            "verification_status": model.verification_status,
+            "disposal_status": "未处理",
+            "created_at": now,
+            "idempotent_replay": False,
+        }
+        _put_idempotent(conn, tool, idempotency_key, result)
+        return result
+
+
+def list_risk_records(
+    ws: Workspace,
+    target_type: str = "",
+    target_id: str = "",
+    level: str = "",
+    verification_status: str = "",
+    disposal_status: str = "",
+    query: str = "",
+    limit: int = 20,
+) -> dict[str, Any]:
+    _check_filter(target_type, RISK_TARGET_TYPES, "target_type")
+    _check_filter(level, RISK_LEVELS, "level")
+    _check_filter(verification_status, RISK_VERIFICATION_STATUSES, "verification_status")
+    _check_filter(disposal_status, RISK_DISPOSAL_STATUSES, "disposal_status")
+    limit = _clamp_limit(limit, default=20, maximum=100)
+    sql = "SELECT * FROM risk_records WHERE 1=1"
+    params: list[Any] = []
+    if target_type:
+        sql += " AND target_type = ?"
+        params.append(target_type)
+    if target_id:
+        sql += " AND target_id = ?"
+        params.append(target_id)
+    if level:
+        sql += " AND level = ?"
+        params.append(level)
+    if verification_status:
+        sql += " AND verification_status = ?"
+        params.append(verification_status)
+    if disposal_status:
+        sql += " AND disposal_status = ?"
+        params.append(disposal_status)
+    if query:
+        sql += " AND (signal LIKE ? OR evidence LIKE ? OR resolution LIKE ?)"
+        like = "%" + query + "%"
+        params.extend([like, like, like])
+    sql += " ORDER BY created_at DESC, risk_id LIMIT ?"
+    params.append(limit)
+    with ws.reader() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {"items": [_risk_from_row(r) for r in rows], "count": len(rows)}
+
+
+def update_risk_resolution(
+    ws: Workspace,
+    risk_id: str,
+    disposal_status: str | None = None,
+    resolution: str | None = None,
+    verification_status: str | None = None,
+    resolved_at: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Record how the user handles a risk signal (never auto-labels fraud)."""
+    tool = "update_risk_resolution"
+    if disposal_status is None and resolution is None and verification_status is None and resolved_at is None:
+        raise McpToolError(VALIDATION_ERROR, "至少提供 disposal_status、resolution、verification_status 或 resolved_at 之一。")
+    if disposal_status is not None:
+        _check_filter(disposal_status, RISK_DISPOSAL_STATUSES, "disposal_status")
+    if verification_status is not None:
+        _check_filter(verification_status, RISK_VERIFICATION_STATUSES, "verification_status")
+    if resolution is not None and len(resolution) > MAX_TEXT:
+        raise McpToolError(VALIDATION_ERROR, "resolution 超过长度上限。")
+    if resolved_at is not None and len(resolved_at) > 40:
+        raise McpToolError(VALIDATION_ERROR, "resolved_at 过长。")
+    with ws.writer() as conn:
+        cached = _get_idempotent(conn, tool, idempotency_key)
+        if cached is not None:
+            cached["idempotent_replay"] = True
+            return cached
+        existing = conn.execute("SELECT * FROM risk_records WHERE risk_id = ?", (risk_id,)).fetchone()
+        if existing is None:
+            raise McpToolError(NOT_FOUND, "未找到该风险记录。")
+        new_disposal = existing["disposal_status"] if disposal_status is None else disposal_status
+        new_verification = existing["verification_status"] if verification_status is None else verification_status
+        new_resolution = existing["resolution"] if resolution is None else resolution
+        new_resolved_at = existing["resolved_at"] if resolved_at is None else resolved_at
+        if resolved_at is None:
+            if new_disposal in ("已处置", "已忽略") and not existing["resolved_at"]:
+                new_resolved_at = today_utc()
+            elif new_disposal in ("未处理", "跟进中"):
+                new_resolved_at = ""
+        now = utc_now()
+        conn.execute(
+            "UPDATE risk_records SET disposal_status = ?, resolution = ?, verification_status = ?, resolved_at = ?, "
+            "updated_at = ? WHERE risk_id = ?",
+            (new_disposal, new_resolution, new_verification, new_resolved_at, now, risk_id),
+        )
+        _audit(conn, "risk_record", risk_id, "update_resolution", "disposal: %s, verification: %s" % (new_disposal, new_verification))
+        row = conn.execute("SELECT * FROM risk_records WHERE risk_id = ?", (risk_id,)).fetchone()
+        result: dict[str, Any] = {"risk": _risk_from_row(row), "idempotent_replay": False}
+        _put_idempotent(conn, tool, idempotency_key, result)
+        return result
+
+
+# ---------------------------------------------------------------------------
+# local search & workspace summary
+# ---------------------------------------------------------------------------
+
+_ESCAPE = " ESCAPE '\\'"
+
+_SEARCH_SPECS: dict[str, dict[str, Any]] = {
+    "evidence": {
+        "select": "evidence_id AS id, title AS title, observed_at AS ts, title AS c1, detail AS c2, related_id AS c3, source_url AS c4",
+        "from": "evidence",
+        "where": "(title LIKE ?" + _ESCAPE + " OR detail LIKE ?" + _ESCAPE + " OR related_id LIKE ?" + _ESCAPE + " OR source_url LIKE ?" + _ESCAPE + ")",
+        "order": "observed_at DESC, created_at DESC",
+    },
+    "jobs": {
+        "select": "job_id AS id, company || ' · ' || title AS title, updated_at AS ts, company AS c1, title AS c2, jd_snapshot AS c3, notes AS c4",
+        "from": "jobs",
+        "where": "(company LIKE ?" + _ESCAPE + " OR title LIKE ?" + _ESCAPE + " OR jd_snapshot LIKE ?" + _ESCAPE + " OR notes LIKE ?" + _ESCAPE + ")",
+        "order": "updated_at DESC",
+    },
+    "job_assessments": {
+        "select": "assessment_id AS id, '匹配分析 · ' || verdict AS title, created_at AS ts, verdict AS c1, summary AS c2, gaps_json AS c3, matched_evidence_json AS c4",
+        "from": "job_assessments",
+        "where": "(verdict LIKE ?" + _ESCAPE + " OR summary LIKE ?" + _ESCAPE + " OR gaps_json LIKE ?" + _ESCAPE + " OR matched_evidence_json LIKE ?" + _ESCAPE + ")",
+        "order": "created_at DESC",
+    },
+    "resume_versions": {
+        "select": "resume_id AS id, title || ' v' || version AS title, created_at AS ts, title AS c1, summary AS c2, content AS c3, '' AS c4",
+        "from": "resume_versions",
+        "where": "(title LIKE ?" + _ESCAPE + " OR summary LIKE ?" + _ESCAPE + " OR content LIKE ?" + _ESCAPE + " OR '' LIKE ?" + _ESCAPE + ")",
+        "order": "created_at DESC",
+    },
+    "applications": {
+        "select": "application_id AS id, company || ' · ' || role AS title, updated_at AS ts, company AS c1, role AS c2, notes AS c3, next_action AS c4",
+        "from": "applications",
+        "where": "(company LIKE ?" + _ESCAPE + " OR role LIKE ?" + _ESCAPE + " OR notes LIKE ?" + _ESCAPE + " OR next_action LIKE ?" + _ESCAPE + ")",
+        "order": "updated_at DESC",
+    },
+    "interview_sessions": {
+        "select": "session_id AS id, round AS title, updated_at AS ts, round AS c1, interviewer AS c2, notes AS c3, questions_json AS c4",
+        "from": "interview_sessions",
+        "where": "(round LIKE ?" + _ESCAPE + " OR interviewer LIKE ?" + _ESCAPE + " OR notes LIKE ?" + _ESCAPE + " OR questions_json LIKE ?" + _ESCAPE + ")",
+        "order": "updated_at DESC",
+    },
+    "interview_reviews": {
+        "select": "review_id AS id, '面试复盘' AS title, updated_at AS ts, summary AS c1, strengths_json AS c2, knowledge_gaps_json AS c3, next_actions_json AS c4",
+        "from": "interview_reviews",
+        "where": "(summary LIKE ?" + _ESCAPE + " OR strengths_json LIKE ?" + _ESCAPE + " OR knowledge_gaps_json LIKE ?" + _ESCAPE + " OR next_actions_json LIKE ?" + _ESCAPE + ")",
+        "order": "updated_at DESC",
+    },
+    "assignments": {
+        "select": "task_id AS id, title AS title, updated_at AS ts, title AS c1, requirements AS c2, rules AS c3, notes AS c4",
+        "from": "assignments",
+        "where": "(title LIKE ?" + _ESCAPE + " OR requirements LIKE ?" + _ESCAPE + " OR rules LIKE ?" + _ESCAPE + " OR notes LIKE ?" + _ESCAPE + ")",
+        "order": "updated_at DESC",
+    },
+    "offers": {
+        "select": "offer_id AS id, 'Offer · ' || COALESCE(NULLIF(contract_entity, ''), offer_id) AS title, updated_at AS ts, contract_entity AS c1, analysis_summary AS c2, risks AS c3, notes AS c4",
+        "from": "offers",
+        "where": "(contract_entity LIKE ?" + _ESCAPE + " OR analysis_summary LIKE ?" + _ESCAPE + " OR risks LIKE ?" + _ESCAPE + " OR notes LIKE ?" + _ESCAPE + ")",
+        "order": "updated_at DESC",
+    },
+    "risk_records": {
+        "select": "risk_id AS id, '风险 · ' || substr(signal, 1, 40) AS title, updated_at AS ts, signal AS c1, evidence AS c2, resolution AS c3, target_id AS c4",
+        "from": "risk_records",
+        "where": "(signal LIKE ?" + _ESCAPE + " OR evidence LIKE ?" + _ESCAPE + " OR resolution LIKE ?" + _ESCAPE + " OR target_id LIKE ?" + _ESCAPE + ")",
+        "order": "updated_at DESC",
+    },
+}
+
+
+def _like_pattern(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "%" + escaped + "%"
+
+
+def _snippet(text: str, term: str, limit: int = 100) -> str:
+    collapsed = " ".join(str(text or "").split())
+    if not collapsed:
+        return ""
+    idx = collapsed.lower().find(term.lower())
+    if idx < 0:
+        return collapsed[:limit] + ("…" if len(collapsed) > limit else "")
+    start = max(0, idx - 30)
+    piece = collapsed[start : start + limit]
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if start + limit < len(collapsed) else ""
+    return prefix + piece + suffix
+
+
+def search_workspace(
+    ws: Workspace,
+    query: str,
+    object_types: list[str] | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Keyword search across local records; returns short snippets, never full text."""
+    if not isinstance(query, str) or not query.strip():
+        raise McpToolError(VALIDATION_ERROR, "query 不能为空。")
+    term = query.strip()
+    if len(term) > 100:
+        raise McpToolError(VALIDATION_ERROR, "query 过长（最多 100 字符）。")
+    if object_types is None or (isinstance(object_types, list) and not object_types):
+        types: list[str] = list(SEARCH_OBJECT_TYPES)
+    elif isinstance(object_types, list) and all(isinstance(t, str) for t in object_types):
+        unknown = [t for t in object_types if t not in SEARCH_OBJECT_TYPES]
+        if unknown:
+            raise McpToolError(VALIDATION_ERROR, "未知的检索类型：" + ", ".join(unknown))
+        types = list(dict.fromkeys(object_types))
+    else:
+        raise McpToolError(VALIDATION_ERROR, "object_types 必须是字符串数组。")
+    limit = _clamp_limit(limit, default=20, maximum=100)
+    pattern = _like_pattern(term)
+    term_lower = term.lower()
+    entries: list[tuple[int, str, dict[str, Any]]] = []
+    with ws.reader() as conn:
+        for otype in types:
+            spec = _SEARCH_SPECS[otype]
+            sql = "SELECT %s FROM %s WHERE %s ORDER BY %s LIMIT ?" % (spec["select"], spec["from"], spec["where"], spec["order"])
+            rows = conn.execute(sql, [pattern, pattern, pattern, pattern, limit]).fetchall()
+            for row in rows:
+                cols = [row["c1"], row["c2"], row["c3"], row["c4"]]
+                source = next((c for c in cols if c and term_lower in str(c).lower()), "")
+                if not source:
+                    source = next((c for c in cols if c), "")
+                title = row["title"] or row["id"]
+                rank = 0 if term_lower in str(title).lower() else 1
+                entries.append(
+                    (
+                        rank,
+                        row["ts"] or "",
+                        {
+                            "object_type": otype,
+                            "object_id": row["id"],
+                            "title": title,
+                            "snippet": _snippet(source, term, 100),
+                        },
+                    )
+                )
+    entries.sort(key=lambda e: e[1], reverse=True)
+    entries.sort(key=lambda e: e[0])
+    items = [e[2] for e in entries[:limit]]
+    return {"query": term, "object_types": types, "items": items, "count": len(items)}
+
+
+def get_workspace_summary(ws: Workspace, days: int = 7) -> dict[str, Any]:
+    """Aggregate counts plus due follow-ups, interviews, assignments, offers and open risks."""
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > 90:
+        raise McpToolError(VALIDATION_ERROR, "days 必须是 1-90 的整数。")
+    today = today_utc()
+    horizon = (date.fromisoformat(today) + timedelta(days=days)).isoformat()
+    tables = (
+        "evidence",
+        "jobs",
+        "job_assessments",
+        "resume_versions",
+        "applications",
+        "interview_sessions",
+        "interview_reviews",
+        "assignments",
+        "offers",
+        "risk_records",
+    )
+    with ws.reader() as conn:
+        counts = {
+            table: int(conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"])
+            for table in tables
+        }
+        by_status = [
+            {"status": r["status"], "count": int(r["c"])}
+            for r in conn.execute(
+                "SELECT status, COUNT(*) AS c FROM applications GROUP BY status ORDER BY c DESC, status"
+            ).fetchall()
+        ]
+        follow_rows = conn.execute(
+            "SELECT application_id, company, role, status, next_follow_up_date, next_action FROM applications "
+            "WHERE next_follow_up_date != '' AND next_follow_up_date <= ? "
+            "AND status NOT IN ('已拒绝', '已关闭', '用户放弃') ORDER BY next_follow_up_date LIMIT 20",
+            (horizon,),
+        ).fetchall()
+        follow_ups = [dict(r, overdue=(r["next_follow_up_date"] < today)) for r in follow_rows]
+
+        upcoming_rows = conn.execute(
+            "SELECT s.session_id, s.application_id, a.company, a.role, s.round, s.scheduled_date, "
+            "s.interview_format, s.status, CASE WHEN r.review_id IS NULL THEN 0 ELSE 1 END AS has_review "
+            "FROM interview_sessions s JOIN applications a ON a.application_id = s.application_id "
+            "LEFT JOIN interview_reviews r ON r.session_id = s.session_id "
+            "WHERE s.status = '准备中' AND s.scheduled_date != '' AND s.scheduled_date <= ? "
+            "ORDER BY s.scheduled_date LIMIT 20",
+            (horizon,),
+        ).fetchall()
+        upcoming_interviews = [dict(r) for r in upcoming_rows]
+
+        awaiting_rows = conn.execute(
+            "SELECT s.session_id, s.application_id, a.company, a.role, s.round, s.scheduled_date "
+            "FROM interview_sessions s JOIN applications a ON a.application_id = s.application_id "
+            "LEFT JOIN interview_reviews r ON r.session_id = s.session_id "
+            "WHERE s.status = '已完成' AND r.review_id IS NULL "
+            "ORDER BY s.scheduled_date DESC, s.updated_at DESC LIMIT 10"
+        ).fetchall()
+        awaiting_review = [dict(r) for r in awaiting_rows]
+
+        assignment_rows = conn.execute(
+            "SELECT t.task_id, t.application_id, a.company, a.role, t.title, t.status, t.deadline "
+            "FROM assignments t JOIN applications a ON a.application_id = t.application_id "
+            "WHERE t.status IN ('已接受', '进行中') AND t.deadline != '' AND t.deadline <= ? "
+            "ORDER BY t.deadline LIMIT 20",
+            (horizon,),
+        ).fetchall()
+        assignments_due = [dict(r) for r in assignment_rows]
+
+        offer_rows = conn.execute(
+            "SELECT o.offer_id, o.application_id, a.company, a.role, o.status, o.reply_deadline, "
+            "o.base_monthly, o.fixed_months FROM offers o JOIN applications a ON a.application_id = o.application_id "
+            "WHERE o.status IN ('已收到', '考虑中') "
+            "ORDER BY (o.reply_deadline = ''), o.reply_deadline, o.updated_at DESC LIMIT 20"
+        ).fetchall()
+        offers_pending = [
+            dict(r, reply_overdue=bool(r["reply_deadline"] and r["reply_deadline"] < today))
+            for r in offer_rows
+        ]
+
+        risk_rows = conn.execute(
+            "SELECT risk_id, target_type, target_id, level, verification_status, disposal_status, signal, created_at "
+            "FROM risk_records WHERE disposal_status IN ('未处理', '跟进中') "
+            "ORDER BY CASE level WHEN '高' THEN 0 WHEN '中' THEN 1 WHEN '低' THEN 2 ELSE 3 END, created_at DESC LIMIT 10"
+        ).fetchall()
+        open_risks = [dict(r) for r in risk_rows]
+        open_risk_count = int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM risk_records WHERE disposal_status IN ('未处理', '跟进中')"
+            ).fetchone()["c"]
+        )
+    return {
+        "generated_at": utc_now(),
+        "today": today,
+        "window_days": days,
+        "counts": counts,
+        "applications_by_status": by_status,
+        "follow_ups_due": follow_ups,
+        "upcoming_interviews": upcoming_interviews,
+        "interviews_awaiting_review": awaiting_review,
+        "assignments_due": assignments_due,
+        "offers_pending": offers_pending,
+        "open_risks": open_risks,
+        "open_risk_count": open_risk_count,
+    }
 
 
 # ---------------------------------------------------------------------------
