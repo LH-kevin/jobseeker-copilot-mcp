@@ -18,9 +18,12 @@ SOURCE_TYPES: tuple[str, ...] = ("user_statement", "external_link", "file", "man
 VERDICTS: tuple[str, ...] = ("强匹配", "部分匹配", "明显缺口", "信息不足")
 RISK_LEVELS: tuple[str, ...] = ("未知", "低", "中", "高")
 VERIFICATION_STATUSES: tuple[str, ...] = ("待核验", "外部核验", "未核实")
+RESUME_FORMATS: tuple[str, ...] = ("markdown", "text")
 
 MAX_TEXT = 20000
+MAX_RESUME_TEXT = 30000
 MAX_SHORT = 200
+MAX_LIST_ITEMS = 50
 
 
 def _check_choice(value: str, allowed: tuple[str, ...], field: str) -> str:
@@ -153,10 +156,72 @@ class JobAssessmentIn(BaseModel):
         return _check_choice(v, VERDICTS, "verdict")
 
 
+def _check_list(values: list[str], field: str, item_limit: int = MAX_SHORT) -> list[str]:
+    if len(values) > MAX_LIST_ITEMS:
+        raise McpToolError(VALIDATION_ERROR, f"字段 {field} 最多 {MAX_LIST_ITEMS} 项。")
+    cleaned: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            raise McpToolError(VALIDATION_ERROR, f"字段 {field} 的每一项必须是非空字符串。")
+        if len(item) > item_limit:
+            raise McpToolError(VALIDATION_ERROR, f"字段 {field} 的单项超过长度上限。")
+        cleaned.append(item.strip())
+    return cleaned
+
+
+class ResumeIn(BaseModel):
+    """A user-confirmed resume version. Content is supplied by the Skill/Host.
+
+    The server never drafts or rewrites resume content; it snapshots exactly
+    what the user confirmed, with links back to evidence and experiences.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=MAX_SHORT)
+    content: str = Field(min_length=1, max_length=MAX_RESUME_TEXT)
+    content_format: str = "markdown"
+    job_id: str = Field(default="", max_length=80)
+    summary: str = Field(default="", max_length=2000)
+    linked_experiences: list[str] = Field(default_factory=list)
+    linked_evidence_ids: list[str] = Field(default_factory=list)
+    note: str = Field(default="", max_length=500)
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise McpToolError(VALIDATION_ERROR, "title 不能为空。")
+        return cleaned
+
+    @field_validator("content")
+    @classmethod
+    def _content(cls, v: str) -> str:
+        if not v.strip():
+            raise McpToolError(VALIDATION_ERROR, "content 不能为空。")
+        return v
+
+    @field_validator("content_format")
+    @classmethod
+    def _content_format(cls, v: str) -> str:
+        return _check_choice(v, RESUME_FORMATS, "content_format")
+
+    @field_validator("linked_experiences")
+    @classmethod
+    def _linked_experiences(cls, v: list[str]) -> list[str]:
+        return _check_list(v, "linked_experiences")
+
+    @field_validator("linked_evidence_ids")
+    @classmethod
+    def _linked_evidence_ids(cls, v: list[str]) -> list[str]:
+        return _check_list(v, "linked_evidence_ids", item_limit=80)
+
+
 # Fields a caller may set or patch on an application record.
 APPLICATION_FIELDS: tuple[str, ...] = (
     "company",
     "role",
+    "resume_id",
     "location",
     "source_url",
     "posted_date",
@@ -179,6 +244,7 @@ APPLICATION_SUMMARY_FIELDS: tuple[str, ...] = (
     "application_id",
     "company",
     "role",
+    "resume_id",
     "location",
     "status",
     "applied_date",

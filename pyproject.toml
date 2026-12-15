@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jobseeker-copilot-mcp"
-version = "0.1.0"
-description = "Local-first MCP server for JobSeeker Copilot: candidate profile, evidence, jobs, applications, and import/export."
+version = "0.2.0"
+description = "Local-first MCP server for JobSeeker Copilot: candidate profile, evidence, jobs, resume versions, applications, and import/export."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

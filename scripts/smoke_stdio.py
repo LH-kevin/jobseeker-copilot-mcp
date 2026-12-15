@@ -18,7 +18,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_TOOLS = 23
+EXPECTED_TOOLS = 27
 
 
 async def main() -> int:
@@ -56,7 +56,7 @@ async def main() -> int:
             assert status["initialized"] is False
             init_result = await call("workspace_initialize")
             assert init_result["created"] is True
-            assert init_result["schema_version"] == 1
+            assert init_result["schema_version"] == 2
             print("PASS workspace_initialize")
 
             # 2. candidate profile
@@ -121,12 +121,31 @@ async def main() -> int:
             assert loaded["verdict"] == "强匹配"
             print("PASS evidence + job + assessment")
 
-            # 4. application + events + csv export
+            # 4. resume version (user-confirmed snapshot) + export
+            resume = await call(
+                "save_resume_version",
+                title="A 版 · Agent 工程师",
+                content="# 示例候选人\n\n- 设备调试 RAG：457 题 Recall@5 0.993\n",
+                summary="Agent 方向定向版",
+                job_id=job["job_id"],
+                linked_evidence_ids=[evidence["evidence_id"]],
+                confirmed_by_user=True,
+            )
+            assert resume["version"] == 1 and "content" not in resume
+            listed_resumes = await call("list_resume_versions", job_id=job["job_id"])
+            assert listed_resumes["count"] == 1 and "content" not in listed_resumes["items"][0]
+            exported_resume = await call("export_resume", resume_id=resume["resume_id"])
+            assert exported_resume["path"].startswith("exports/resumes/")
+            assert "content" not in exported_resume
+            print("PASS resume version + export")
+
+            # 5. application + events + csv export
             app = await call(
                 "create_application",
                 company="示例科技",
                 role="Agent 工程师",
                 job_id=job["job_id"],
+                resume_id=resume["resume_id"],
                 status="已投递",
                 applied_date="2026-12-15",
             )
@@ -136,6 +155,7 @@ async def main() -> int:
                 patch={"next_action": "等 HR 回复"},
             )
             assert updated_app["application"]["location"] == "上海"
+            assert updated_app["application"]["resume_id"] == resume["resume_id"]
             await call("record_application_event", application_id=app["application_id"], event_type="hr_reply", note="约面")
             events = await call("list_application_events", application_id=app["application_id"])
             assert "hr_reply" in [e["event_type"] for e in events["items"]]
@@ -145,12 +165,13 @@ async def main() -> int:
             assert csv_dry["conflict_count"] == 0 and csv_dry["unchanged_count"] == 1
             print("PASS applications + events + csv export/dry-run")
 
-            # 5. backup + final status
+            # 6. backup + final status
             backup = await call("workspace_backup")
             assert backup["backup_path"].startswith("backups/")
             final = await call("workspace_status")
             assert final["counts"]["applications"] == 1
             assert final["counts"]["evidence"] == 1
+            assert final["counts"]["resume_versions"] == 1
             assert final["candidate_profile_version"] == 2
             print("PASS backup + final status")
             print(f"workspace: {workspace}")

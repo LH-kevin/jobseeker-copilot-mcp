@@ -8,6 +8,7 @@ request leaves nothing behind.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from typing import Any
@@ -21,6 +22,7 @@ from .schemas import (
     EvidenceIn,
     JobAssessmentIn,
     JobIn,
+    ResumeIn,
     apply_profile_patch,
     validate_application_patch,
 )
@@ -29,6 +31,18 @@ from .util import new_id, one_line, today_utc, utc_now
 from .workspace import Workspace
 
 PROFILE_SECTIONS = ("targets", "experience", "skills", "preferences", "status", "pending_verifications")
+RESUME_SUMMARY_COLUMNS = (
+    "resume_id",
+    "title",
+    "version",
+    "job_id",
+    "content_format",
+    "summary",
+    "char_count",
+    "sha256",
+    "confirmed_at",
+    "created_at",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +81,18 @@ def _put_idempotent(conn: sqlite3.Connection, tool_name: str, key: str | None, r
 
 def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
+
+
+def _as_bool(value: Any, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise McpToolError(VALIDATION_ERROR, f"{field} 必须是布尔值（true/false）。")
+
+
+def _require_resume(conn: sqlite3.Connection, resume_id: str) -> None:
+    row = conn.execute("SELECT resume_id FROM resume_versions WHERE resume_id = ?", (resume_id,)).fetchone()
+    if row is None:
+        raise McpToolError(NOT_FOUND, "关联的简历版本不存在。")
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +561,222 @@ def get_job_assessment(ws: Workspace, assessment_id: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# resume versions (append-only, user-confirmed snapshots)
+# ---------------------------------------------------------------------------
+
+
+def _resume_artifact_rel(resume_id: str, content_format: str) -> str:
+    suffix = ".md" if content_format == "markdown" else ".txt"
+    return f"artifacts/resumes/{resume_id}{suffix}"
+
+
+def _resume_suffix(content_format: str) -> str:
+    return ".md" if content_format == "markdown" else ".txt"
+
+
+def save_resume_version(
+    ws: Workspace,
+    title: str,
+    content: str,
+    content_format: str = "markdown",
+    job_id: str = "",
+    summary: str = "",
+    linked_experiences: list[str] | None = None,
+    linked_evidence_ids: list[str] | None = None,
+    confirmed_by_user: bool = False,
+    note: str = "",
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Append a user-confirmed resume version; never overwrites prior versions.
+
+    The server does not generate resume content: the caller must pass
+    ``confirmed_by_user=True`` after showing the exact text to the user.
+    Version numbers increment per (title, job_id) lineage.
+    """
+    tool = "save_resume_version"
+    if not _as_bool(confirmed_by_user, "confirmed_by_user"):
+        raise McpToolError(
+            VALIDATION_ERROR,
+            "简历内容须经用户确认后才能保存：请先向用户展示完整内容并获得确认，再传 confirmed_by_user=true。",
+        )
+    try:
+        model = ResumeIn(
+            title=title,
+            content=content,
+            content_format=content_format,
+            job_id=job_id or "",
+            summary=summary,
+            linked_experiences=linked_experiences or [],
+            linked_evidence_ids=linked_evidence_ids or [],
+            note=note,
+        )
+    except McpToolError:
+        raise
+    except Exception as exc:  # pydantic.ValidationError and friends
+        raise McpToolError(VALIDATION_ERROR, "简历字段校验失败：请检查 title、content 与 content_format。") from exc
+
+    with ws.writer() as conn:
+        cached = _get_idempotent(conn, tool, idempotency_key)
+        if cached is not None:
+            cached["idempotent_replay"] = True
+            return cached
+        if model.job_id:
+            job = conn.execute("SELECT job_id FROM jobs WHERE job_id = ?", (model.job_id,)).fetchone()
+            if job is None:
+                raise McpToolError(NOT_FOUND, "关联岗位不存在。如为通用版简历，可不传 job_id。")
+        evidence_ids = list(dict.fromkeys(model.linked_evidence_ids))
+        if evidence_ids:
+            placeholders = ", ".join("?" for _ in evidence_ids)
+            rows = conn.execute(
+                f"SELECT evidence_id FROM evidence WHERE evidence_id IN ({placeholders})",
+                evidence_ids,
+            ).fetchall()
+            known = {r["evidence_id"] for r in rows}
+            missing = [eid for eid in evidence_ids if eid not in known]
+            if missing:
+                raise McpToolError(
+                    VALIDATION_ERROR,
+                    "关联证据不存在：" + ", ".join(missing[:10]) + "。请先保存证据或移除无效引用。",
+                )
+        lineage = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM resume_versions "
+            "WHERE title = ? AND COALESCE(job_id, '') = ?",
+            (model.title, model.job_id),
+        ).fetchone()
+        version = int(lineage["v"]) + 1
+        resume_id = new_id("res")
+        now = utc_now()
+        digest = hashlib.sha256(model.content.encode("utf-8")).hexdigest()
+        artifact_rel = _resume_artifact_rel(resume_id, model.content_format)
+        artifact_abs = ws.path / artifact_rel
+        artifact_abs.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            artifact_abs.write_text(model.content, encoding="utf-8")
+        except OSError as exc:
+            raise McpToolError(VALIDATION_ERROR, "无法写入简历快照文件，本次保存未生效。") from exc
+        try:
+            conn.execute(
+                "INSERT INTO resume_versions(resume_id, job_id, title, version, content_format, content, summary, "
+                "linked_experiences_json, linked_evidence_json, artifact_path, sha256, char_count, note, "
+                "confirmed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    resume_id,
+                    model.job_id or None,
+                    model.title,
+                    version,
+                    model.content_format,
+                    model.content,
+                    model.summary,
+                    json.dumps(model.linked_experiences, ensure_ascii=False),
+                    json.dumps(evidence_ids, ensure_ascii=False),
+                    artifact_rel,
+                    digest,
+                    len(model.content),
+                    model.note,
+                    now,
+                    now,
+                ),
+            )
+        except Exception:
+            artifact_abs.unlink(missing_ok=True)
+            raise
+        _audit(conn, "resume", resume_id, "create", "%s v%d" % (one_line(model.title, 60), version))
+        result: dict[str, Any] = {
+            "resume_id": resume_id,
+            "title": model.title,
+            "version": version,
+            "job_id": model.job_id,
+            "content_format": model.content_format,
+            "summary": model.summary,
+            "linked_experiences": model.linked_experiences,
+            "linked_evidence_ids": evidence_ids,
+            "artifact_path": artifact_rel,
+            "sha256": digest,
+            "char_count": len(model.content),
+            "confirmed_at": now,
+            "created_at": now,
+            "idempotent_replay": False,
+        }
+        _put_idempotent(conn, tool, idempotency_key, result)
+        return result
+
+
+def get_resume_version(ws: Workspace, resume_id: str, include_content: bool = False) -> dict[str, Any]:
+    """Read one resume version's metadata; full text only when explicitly requested."""
+    include_content = _as_bool(include_content, "include_content")
+    with ws.reader() as conn:
+        row = conn.execute("SELECT * FROM resume_versions WHERE resume_id = ?", (resume_id,)).fetchone()
+    if row is None:
+        raise McpToolError(NOT_FOUND, "未找到该简历版本。")
+    record = dict(row)
+    record["version"] = int(record["version"])
+    record["linked_experiences"] = json.loads(record.pop("linked_experiences_json"))
+    record["linked_evidence_ids"] = json.loads(record.pop("linked_evidence_json"))
+    record["has_content"] = True
+    if not include_content:
+        record.pop("content", None)
+    return record
+
+
+def list_resume_versions(
+    ws: Workspace,
+    title: str = "",
+    job_id: str = "",
+    query: str = "",
+    limit: int = 20,
+) -> dict[str, Any]:
+    """List resume versions as summaries (never full text)."""
+    limit = _clamp_limit(limit, default=20, maximum=100)
+    sql = "SELECT %s FROM resume_versions WHERE 1=1" % ", ".join(RESUME_SUMMARY_COLUMNS)
+    params: list[Any] = []
+    if title:
+        sql += " AND title LIKE ?"
+        params.append("%" + title + "%")
+    if job_id:
+        sql += " AND job_id = ?"
+        params.append(job_id)
+    if query:
+        sql += " AND (title LIKE ? OR summary LIKE ?)"
+        like = "%" + query + "%"
+        params.extend([like, like])
+    sql += " ORDER BY created_at DESC, version DESC LIMIT ?"
+    params.append(limit)
+    with ws.reader() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {"items": [dict(r) for r in rows], "count": len(rows)}
+
+
+def export_resume(ws: Workspace, resume_id: str, include_content: bool = False) -> dict[str, Any]:
+    """Export a saved resume version unchanged to exports/resumes/<resume_id>.<ext>.
+
+    The exported bytes are exactly the stored snapshot (sha256 matches); the
+    full text is returned only when include_content=True.
+    """
+    include_content = _as_bool(include_content, "include_content")
+    with ws.reader() as conn:
+        row = conn.execute("SELECT * FROM resume_versions WHERE resume_id = ?", (resume_id,)).fetchone()
+    if row is None:
+        raise McpToolError(NOT_FOUND, "未找到该简历版本。")
+    content = row["content"]
+    rel_path = "exports/resumes/%s%s" % (row["resume_id"], _resume_suffix(row["content_format"]))
+    target = ws.path / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    result: dict[str, Any] = {
+        "resume_id": row["resume_id"],
+        "title": row["title"],
+        "version": int(row["version"]),
+        "content_format": row["content_format"],
+        "path": rel_path,
+        "bytes": len(content.encode("utf-8")),
+        "sha256": row["sha256"],
+    }
+    if include_content:
+        result["content"] = content
+    return result
+
+
+# ---------------------------------------------------------------------------
 # applications & events
 # ---------------------------------------------------------------------------
 
@@ -564,6 +806,7 @@ def create_application(
     company: str,
     role: str,
     job_id: str | None = None,
+    resume_id: str = "",
     location: str = "",
     source_url: str = "",
     posted_date: str = "",
@@ -590,6 +833,7 @@ def create_application(
             {
                 "company": company,
                 "role": role,
+                "resume_id": resume_id,
                 "location": location,
                 "source_url": source_url,
                 "posted_date": posted_date,
@@ -621,16 +865,19 @@ def create_application(
                 fields["salary_range"] = job["salary_text"]
             if not fields["risk_level"]:
                 fields["risk_level"] = job["risk_level"]
+        if fields["resume_id"]:
+            _require_resume(conn, fields["resume_id"])
         application_id = new_id("app")
         now = utc_now()
         conn.execute(
-            "INSERT INTO applications(application_id, job_id, company, role, location, source_url, posted_date, "
+            "INSERT INTO applications(application_id, job_id, resume_id, company, role, location, source_url, posted_date, "
             "salary_range, salary_basis, match_level, risk_level, applied_date, status, contact, interview_round, "
             "last_update, next_action, next_follow_up_date, notes, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 application_id,
                 job_id or None,
+                fields["resume_id"] or None,
                 fields["company"],
                 fields["role"],
                 fields["location"],
@@ -690,6 +937,12 @@ def update_application(
             raise McpToolError(VALIDATION_ERROR, "role 不能为空。")
         if "status" in cleaned and not cleaned["status"].strip():
             raise McpToolError(VALIDATION_ERROR, "status 不能为空。")
+        if "resume_id" in cleaned:
+            cleaned["resume_id"] = cleaned["resume_id"].strip()
+            if cleaned["resume_id"]:
+                _require_resume(conn, cleaned["resume_id"])
+            else:
+                cleaned["resume_id"] = None
         assignments = ", ".join(f"{key} = ?" for key in cleaned)
         now = utc_now()
         params = list(cleaned.values()) + [now, now, application_id]
