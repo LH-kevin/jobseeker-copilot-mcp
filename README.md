@@ -7,7 +7,7 @@
 - **不代替用户行动**：没有登录招聘网站、自动投递、自动私信、自动提交测评或接受 Offer 的工具。
 - **不提供通用能力**：没有任意文件读写、Shell、任意 SQL、通用网络抓取工具。
 
-> 实现状态：Phase 0 设计稿 (`JobSeeker_Copilot_MCP_Phase0_Architecture_v0.2`) 的 P1 + P2 + P3 已全部实现（42 个工具，schema v3）。已通过 66 个单元测试与官方 MCP 客户端的 STDIO 端到端冒烟测试；四个目标 Host 的逐个冒烟（文档 P4）尚未进行，见「Roadmap」。
+> 实现状态：Phase 0 设计稿 (`JobSeeker_Copilot_MCP_Phase0_Architecture_v0.2`) 的 P1 + P2 + P3 已全部实现（42 个工具，schema v3）。已通过 66 个单元测试与官方 MCP 客户端的 STDIO 端到端冒烟测试；P4 四宿主实测进度 1/4（WorkBuddy 已实测通过），其余见「Roadmap」。
 
 ## 快速开始
 
@@ -146,7 +146,7 @@ SQLite 表：`schema_migrations`、`candidate_profile`、`profile_versions`、`e
 
 尚未实现（架构文档后续阶段）：
 
-- P4：WorkBuddy 已写入 `~/.workbuddy/mcp.json` 并通过 `smoke_host_config.py` 配置级冒烟（真实工作区 `<workspace>`），待在客户端 Trust 后做一次会话内调用确认；Claude Code / Codex / DeepSeek Harness 待逐个配置；多进程迁移锁与备份恢复演练待做。
+- P4：**WorkBuddy 实测通过**（2026-12-15）：`~/.workbuddy/mcp.json` 写入 `jobseeker-copilot`，Trust 后在真实新会话调用 `mcp__jobseeker-copilot__workspace_status`，返回 `initialized: true`、`schema_version: 3`、`app_version: 0.3.0`、`warnings: []`、`workspace_id: <workspace_id>`（真实工作区 `<workspace>`，11 张表均为 0）；此前已由 `smoke_host_config.py` 完成配置级冒烟。Claude Code / Codex / DeepSeek Harness 待逐个配置；多进程迁移锁与备份恢复演练待做。
 - 可选只读 Resources（`jobseeker://...`）与 MCP Prompts 不进入核心路径。
 - 数据库级加密（SQLCipher）不在范围内，建议依赖操作系统磁盘加密。
 
