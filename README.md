@@ -146,7 +146,7 @@ SQLite 表：`schema_migrations`、`candidate_profile`、`profile_versions`、`e
 
 尚未实现（架构文档后续阶段）：
 
-- P4：**WorkBuddy 实测通过**（2026-12-15）：`~/.workbuddy/mcp.json` 写入 `jobseeker-copilot`，Trust 后在真实新会话调用 `mcp__jobseeker-copilot__workspace_status`，返回 `initialized: true`、`schema_version: 3`、`app_version: 0.3.0`、`warnings: []`、`workspace_id: ws_cc670c7e8ccb`（真实工作区 `C:/Users/huan2/AppData/Local/JobSeekerCopilot/JobSeekerCopilotData`，11 张表均为 0）；此前已由 `smoke_host_config.py` 完成配置级冒烟。Claude Code / Codex / DeepSeek Harness 待逐个配置；多进程迁移锁与备份恢复演练待做。
+- P4：**WorkBuddy 实测通过**（2026-12-15）：`~/.workbuddy/mcp.json` 写入 `jobseeker-copilot`，Trust 后在真实新会话调用 `mcp__jobseeker-copilot__workspace_status`，返回 `initialized: true`、`schema_version: 3`、`app_version: 0.3.0`、`warnings: []`、`workspace_id: ws_cc670c7e8ccb`（真实工作区 `E:/workbudy/JobSeekerCopilotData`，由 `%LOCALAPPDATA%` 整目录迁入、`workspace_id` 与库内容保留，11 张表均为 0）；此前已由 `smoke_host_config.py` 完成配置级冒烟。Claude Code / Codex / DeepSeek Harness 待逐个配置；多进程迁移锁与备份恢复演练待做。
 - 可选只读 Resources（`jobseeker://...`）与 MCP Prompts 不进入核心路径。
 - 数据库级加密（SQLCipher）不在范围内，建议依赖操作系统磁盘加密。
 
