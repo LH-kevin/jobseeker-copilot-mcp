@@ -156,7 +156,7 @@ def test_resume_audit_and_status_count(ws):
     assert len(rows) == 1 and rows[0]["object_type"] == "resume"
 
 
-def test_v1_workspace_migrates_to_v2_in_place(tmp_path):
+def test_v1_workspace_migrates_to_latest_in_place(tmp_path):
     from jobseeker_mcp import db
     from jobseeker_mcp.workspace import Workspace
 
@@ -177,7 +177,7 @@ def test_v1_workspace_migrates_to_v2_in_place(tmp_path):
 
     ws = Workspace(path)
     status = ws.initialize()
-    assert status["schema_version"] == 2 and status["created"] is False
+    assert status["schema_version"] == 3 and status["created"] is False
     apps = services.list_applications(ws)["items"]
     assert len(apps) == 1
     assert apps[0]["company"] == "旧公司" and apps[0]["resume_id"] is None

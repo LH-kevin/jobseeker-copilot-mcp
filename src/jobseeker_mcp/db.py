@@ -19,7 +19,7 @@ from typing import Iterator
 
 from .errors import CONFLICT, WORKSPACE_BUSY, McpToolError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BUSY_TIMEOUT_MS = 5000
 
 MIGRATIONS: list[tuple[int, str]] = [
@@ -169,6 +169,114 @@ MIGRATIONS: list[tuple[int, str]] = [
 
         ALTER TABLE applications ADD COLUMN resume_id TEXT REFERENCES resume_versions(resume_id) ON DELETE SET NULL;
         CREATE INDEX idx_applications_resume ON applications(resume_id);
+        """,
+    ),
+    (
+        3,
+        """
+        CREATE TABLE interview_sessions (
+            session_id TEXT PRIMARY KEY,
+            application_id TEXT NOT NULL REFERENCES applications(application_id) ON DELETE CASCADE,
+            round TEXT NOT NULL,
+            scheduled_date TEXT NOT NULL DEFAULT '',
+            interview_format TEXT NOT NULL DEFAULT '',
+            interviewer TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '准备中',
+            outcome TEXT NOT NULL DEFAULT '待定',
+            questions_json TEXT NOT NULL DEFAULT '[]',
+            prep_notes TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_interview_app ON interview_sessions(application_id);
+        CREATE INDEX idx_interview_date ON interview_sessions(scheduled_date);
+
+        CREATE TABLE interview_reviews (
+            review_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL UNIQUE REFERENCES interview_sessions(session_id) ON DELETE CASCADE,
+            summary TEXT NOT NULL DEFAULT '',
+            strengths_json TEXT NOT NULL DEFAULT '[]',
+            evidence_gaps_json TEXT NOT NULL DEFAULT '[]',
+            knowledge_gaps_json TEXT NOT NULL DEFAULT '[]',
+            structure_issues_json TEXT NOT NULL DEFAULT '[]',
+            company_insights_json TEXT NOT NULL DEFAULT '[]',
+            hr_followups_json TEXT NOT NULL DEFAULT '[]',
+            next_actions_json TEXT NOT NULL DEFAULT '[]',
+            practice_questions_json TEXT NOT NULL DEFAULT '[]',
+            follow_up_date TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE assignments (
+            task_id TEXT PRIMARY KEY,
+            application_id TEXT NOT NULL REFERENCES applications(application_id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            requirements TEXT NOT NULL DEFAULT '',
+            rules TEXT NOT NULL DEFAULT '',
+            deadline TEXT NOT NULL DEFAULT '',
+            estimated_hours TEXT NOT NULL DEFAULT '',
+            deliverables_json TEXT NOT NULL DEFAULT '[]',
+            ip_risks_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT '待评估',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_assignments_app ON assignments(application_id);
+        CREATE INDEX idx_assignments_status ON assignments(status);
+
+        CREATE TABLE offers (
+            offer_id TEXT PRIMARY KEY,
+            application_id TEXT NOT NULL REFERENCES applications(application_id) ON DELETE CASCADE,
+            contract_entity TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL DEFAULT '待核实',
+            base_monthly REAL,
+            fixed_months REAL NOT NULL DEFAULT 12,
+            probation_monthly REAL,
+            probation_months REAL NOT NULL DEFAULT 0,
+            bonus_conservative REAL NOT NULL DEFAULT 0,
+            bonus_neutral REAL NOT NULL DEFAULT 0,
+            bonus_optimistic REAL NOT NULL DEFAULT 0,
+            equity_text TEXT NOT NULL DEFAULT '',
+            social_insurance TEXT NOT NULL DEFAULT '',
+            location TEXT NOT NULL DEFAULT '',
+            work_hours TEXT NOT NULL DEFAULT '',
+            role_duties TEXT NOT NULL DEFAULT '',
+            reporting TEXT NOT NULL DEFAULT '',
+            growth TEXT NOT NULL DEFAULT '',
+            restrictive_clauses TEXT NOT NULL DEFAULT '',
+            risks TEXT NOT NULL DEFAULT '',
+            pending_confirmations_json TEXT NOT NULL DEFAULT '[]',
+            received_date TEXT NOT NULL DEFAULT '',
+            reply_deadline TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '已收到',
+            analysis_summary TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_offers_app ON offers(application_id);
+        CREATE INDEX idx_offers_status ON offers(status);
+
+        CREATE TABLE risk_records (
+            risk_id TEXT PRIMARY KEY,
+            target_type TEXT NOT NULL,
+            target_id TEXT NOT NULL DEFAULT '',
+            signal TEXT NOT NULL,
+            evidence TEXT NOT NULL DEFAULT '',
+            source_url TEXT NOT NULL DEFAULT '',
+            level TEXT NOT NULL DEFAULT '未知',
+            verification_status TEXT NOT NULL DEFAULT '待核查',
+            disposal_status TEXT NOT NULL DEFAULT '未处理',
+            resolution TEXT NOT NULL DEFAULT '',
+            resolved_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_risks_target ON risk_records(target_type, target_id);
+        CREATE INDEX idx_risks_disposal ON risk_records(disposal_status);
         """,
     ),
 ]

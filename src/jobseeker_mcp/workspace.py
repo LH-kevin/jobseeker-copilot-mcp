@@ -142,6 +142,11 @@ class Workspace:
                 "resume_versions": _count(conn, "resume_versions"),
                 "applications": _count(conn, "applications"),
                 "application_events": _count(conn, "application_events"),
+                "interview_sessions": _count(conn, "interview_sessions"),
+                "interview_reviews": _count(conn, "interview_reviews"),
+                "assignments": _count(conn, "assignments"),
+                "offers": _count(conn, "offers"),
+                "risk_records": _count(conn, "risk_records"),
             }
             profile_row = conn.execute("SELECT version, updated_at FROM candidate_profile WHERE profile_id = 1").fetchone()
             meta = self._read_meta()

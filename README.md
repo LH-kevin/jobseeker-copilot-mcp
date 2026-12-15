@@ -1,13 +1,13 @@
 # JobSeeker Copilot MCP Server
 
-[JobSeeker Copilot](https://github.com/LH-kevin) Skill 的本地工具层与持久化组件：把「候选人档案 / 证据 / 岗位 / 匹配分析 / 简历版本 / 投递记录」暴露为标准 MCP 工具，让 Codex、Claude Code、WorkBuddy、DeepSeek Harness 等支持 MCP 的宿主读写**同一份由用户控制的本地数据**。
+[JobSeeker Copilot](https://github.com/LH-kevin) Skill 的本地工具层与持久化组件：把「候选人档案 / 证据 / 岗位 / 匹配分析 / 简历版本 / 投递记录 / 面试与复盘 / 笔试作业 / Offer / 风险记录」暴露为标准 MCP 工具，让 Codex、Claude Code、WorkBuddy、DeepSeek Harness 等支持 MCP 的宿主读写**同一份由用户控制的本地数据**。
 
 - **本地优先**：数据只存在用户指定的工作区（SQLite + 私有文件），不依赖云端账号，不含任何自动上传。
 - **只做工具，不做判断**：意图识别、工作流编排、求职判断仍由 Skill 完成；本服务只负责校验、读写、导入导出。
 - **不代替用户行动**：没有登录招聘网站、自动投递、自动私信、自动提交测评或接受 Offer 的工具。
 - **不提供通用能力**：没有任意文件读写、Shell、任意 SQL、通用网络抓取工具。
 
-> 实现状态：Phase 0 设计稿 (`JobSeeker_Copilot_MCP_Phase0_Architecture_v0.2`) 的 P1 + P2 MVP，加 P3 的 Resume 组。已通过 43 个单元测试与官方 MCP 客户端的 STDIO 端到端冒烟测试；四个目标 Host 的逐个冒烟（文档 P4）与 P3 其余四组尚未进行，见「Roadmap」。
+> 实现状态：Phase 0 设计稿 (`JobSeeker_Copilot_MCP_Phase0_Architecture_v0.2`) 的 P1 + P2 + P3 已全部实现（42 个工具，schema v3）。已通过 66 个单元测试与官方 MCP 客户端的 STDIO 端到端冒烟测试；四个目标 Host 的逐个冒烟（文档 P4）尚未进行，见「Roadmap」。
 
 ## 快速开始
 
@@ -67,7 +67,7 @@ env = { PYTHONPATH = "E:/path/to/jobseeker-copilot-mcp/src" }
 
 > 不同宿主的配置字段与工具注解支持程度不完全一致；请以各宿主实测为准（文档 P4）。
 
-## 工具清单（27 个）
+## 工具清单（42 个）
 
 | 分组 | 工具 | 说明 |
 |---|---|---|
@@ -77,6 +77,11 @@ env = { PYTHONPATH = "E:/path/to/jobseeker-copilot-mcp/src" }
 | Jobs | `save_job` / `get_job` / `search_saved_jobs` / `save_job_assessment` / `get_job_assessment` | 岗位与 JD 快照、核验状态、风险等级、匹配分析 |
 | Resume | `save_resume_version` / `get_resume_version` / `list_resume_versions` / `export_resume` | 经用户确认的简历版本（追加式快照、自动版本号、可关联岗位与证据），默认不返回正文 |
 | Applications | `create_application` / `update_application` / `list_applications` / `record_application_event` / `list_application_events` | 投递记录与追加式事件历史，可经 `resume_id` 关联所用简历版本 |
+| Interviews | `save_interview_session` / `get_interview_session` / `save_interview_review` / `list_interview_sessions` | 面试轮次、准备材料、问题与回答（按 session 新建或更新），每场面试一份复盘（优势 / 证据缺口 / 知识缺口 / 结构问题 / 追问 / 下一步） |
+| Assignments | `save_assignment` / `update_assignment` / `get_assignment` | 笔试与面试作业：要求、规则、截止时间、预计工时、交付物、IP / 保密风险 |
+| Offers | `save_offer` / `get_offer` / `compare_offers` | 结构化 Offer 条件（合同主体、固定与浮动薪酬、试用期、条款）+ 只做确定性税前算术的并排比较 |
+| Risk | `save_risk_record` / `list_risk_records` / `update_risk_resolution` | 招聘风险信号、证据、等级、核查状态与处置记录（不直接定性） |
+| Search / Summary | `search_workspace` / `get_workspace_summary` | 全工作区关键词检索（只返回 100 字内片段）；只读汇总：数量、投递状态分布、到期跟进 / 面试 / 作业、待决 Offer、未处理风险 |
 | Import / Export | `export_candidate_profile` / `import_candidate_profile` / `export_application_tracker` / `import_application_tracker` | 兼容 Skill 的 Markdown 档案与 CSV 投递表模板 |
 
 写入类工具支持可选的 `idempotency_key`：相同 key 重试返回首次结果（`idempotent_replay: true`），不会重复创建记录。可预期的领域错误以 `{"ok": false, "error": {"code": ..., "message": ...}}` 返回，错误码：`WORKSPACE_NOT_INITIALIZED`、`WORKSPACE_BUSY`、`CONFLICT`、`NOT_FOUND`、`VALIDATION_ERROR`。
@@ -88,6 +93,14 @@ env = { PYTHONPATH = "E:/path/to/jobseeker-copilot-mcp/src" }
 - **可追溯**：`linked_experiences` 记录所依据的经历/项目，`linked_evidence_ids` 逐条校验必须已存在于 `evidence` 表；`job_id` 必须已存在；保存时记录正文 `sha256`。
 - **最小暴露**：返回结果、列表与导出默认都不含正文；`get_resume_version` / `export_resume` 只有显式 `include_content=true` 才返回全文。
 - **原样导出**：`export_resume` 把快照写到 `exports/resumes/<resume_id>.md|.txt`，字节数与 `sha256` 与保存时一致。
+
+### 面试、作业、Offer、风险与汇总的边界
+
+- **面试**：新建时 `round` 必填；更新传 `session_id`，未传（`None`）的字段保持原值。`questions` 接受对象数组或纯字符串，统一存为 `{question, answer, follow_up, improvement}`。每场面试最多一份复盘，重复保存按传入字段更新；`status` / `outcome` 限定在受控词表内。
+- **作业**：`save_assignment` 只新建，`update_assignment` 做字段级局部更新（含 `status`）；均必须指向已存在的投递记录。
+- **Offer**：金额为人民币元、税前；`fixed_months` 默认 12。`compare_offers` 只做确定性算术（`固定年薪 = base_monthly × fixed_months`，`年度现金 = 固定年薪 + 保守/中性/乐观浮动`），**不排名、不打分、不折算股权**，并返回 `missing_fields` 提示缺失项；分析结论由 Skill/Host 写入 `analysis_summary`。
+- **风险**：只记录信号、证据、等级、核查状态与处置，不直接定性为诈骗或违法；`target_type` 为 `job` / `application` / `offer` 时 `target_id` 必须已存在。标记 `已处置` / `已忽略` 且未传日期时自动记当天，重新打开（`未处理` / `跟进中`）时清空 `resolved_at`。
+- **检索与汇总**：`search_workspace` 覆盖 10 类对象，转义 `%` / `_` / `\`，只返回 100 字以内片段，不返回全文；`get_workspace_summary(days)` 为只读聚合，窗口 1–90 天，逾期项带 `overdue` / `reply_overdue` 标记，不做任何判断或建议。
 
 ## 工作区与数据模型
 
@@ -101,12 +114,12 @@ JobSeekerCopilotData/
 └─ workspace.json                 # workspace_id / schema_version / created_at
 ```
 
-SQLite 表：`schema_migrations`、`candidate_profile`、`profile_versions`、`evidence`、`jobs`、`job_assessments`、`resume_versions`、`applications`（含 `resume_id`）、`application_events`、`audit_events`、`idempotency_keys`。schema 当前版本为 2，旧工作区在 `workspace_initialize` 时自动执行 v2 迁移（新增 `resume_versions` 表与 `applications.resume_id` 列，不改动既有记录）。
+SQLite 表：`schema_migrations`、`candidate_profile`、`profile_versions`、`evidence`、`jobs`、`job_assessments`、`resume_versions`、`applications`（含 `resume_id`）、`application_events`、`interview_sessions`、`interview_reviews`、`assignments`、`offers`、`risk_records`、`audit_events`、`idempotency_keys`。schema 当前版本为 3；旧工作区在 `workspace_initialize` 时自动执行缺失的 v2 / v3 迁移（v2：`resume_versions` 表与 `applications.resume_id`；v3：`interview_sessions` / `interview_reviews` / `assignments` / `offers` / `risk_records` 五张表），不改动既有记录。
 
 关键约束与设计取舍：
 
 - **并发**：写入统一 `BEGIN IMMEDIATE` + 短事务；锁冲突返回 `WORKSPACE_BUSY`，唯一性冲突返回 `CONFLICT`，不静默覆盖。迁移在独占事务中执行，天然形成跨进程迁移互斥。
-- **版本化**：档案每次更新生成 `profile_versions` 新版本；简历每个已确认版本是不可变快照，版本号按 `title + job_id` 递增；投递变更追加 `application_events`；重要变更写 `audit_events`（只记摘要，不记敏感全文）。
+- **版本化**：档案每次更新生成 `profile_versions` 新版本；简历每个已确认版本是不可变快照，版本号按 `title + job_id` 递增；投递变更追加 `application_events`；面试 / 复盘 / 作业 / Offer 的新建与更新、风险处置与导入均写 `audit_events`（只记摘要，不记敏感全文）。
 - **导入不覆盖**：Markdown / CSV 导入默认 `dry_run=true`，先报告新增 / 变更 / 冲突；CSV 冲突按 `on_conflict=skip|update` 显式处理。
 - **不锁定**：导出始终按 Skill 原模板字段输出，`candidate-profile.md` 与 `application-tracker.csv` 可脱离数据库独立使用。
 - **路径约束**：导入只读取工作区 `imports/` 下文件，或在参数里直接传文本；工具不接受任意绝对路径。
@@ -114,22 +127,21 @@ SQLite 表：`schema_migrations`、`candidate_profile`、`profile_versions`、`e
 ## 测试与验收
 
 ```bash
-# 单元测试（43 项）
+# 单元测试（66 项）
 .venv/Scripts/python.exe -m pytest -q
 
-# STDIO 端到端冒烟：真实子进程 + 官方 MCP 客户端，列出 27 个工具并跑通主要流程
+# STDIO 端到端冒烟：真实子进程 + 官方 MCP 客户端，列出 42 个工具并跑通主要流程
 .venv/Scripts/python.exe scripts/smoke_stdio.py
 ```
 
-测试覆盖：工作区幂等初始化与备份、路径越界拒绝、档案补丁与版本、Markdown 往返、证据状态约束、岗位更新不清空 JD 快照、匹配分析、简历版本确认门槛与追加式版本号、证据/岗位关联校验、正文默认隐藏、原样导出校验、投递创建/更新/事件与简历关联、幂等键重放、CSV 导出与导入 dry-run / 冲突 skip|update、多线程并发写入不丢记录。
+测试覆盖：工作区幂等初始化与备份、路径越界拒绝、档案补丁与版本、Markdown 往返、证据状态约束、岗位更新不清空 JD 快照、匹配分析、简历版本确认门槛与追加式版本号、证据/岗位关联校验、正文默认隐藏、原样导出校验、投递创建/更新/事件与简历关联、面试新建/局部更新/问题归一化与复盘 upsert、作业局部更新与状态约束、Offer 必填/范围校验与比较算术、风险对象存在性校验与处置日期自动维护、全库检索的类型过滤/排序/通配符转义与片段截断、汇总窗口与逾期标记、v1 工作区就地迁移到最新 schema、幂等键重放、CSV 导出与导入 dry-run / 冲突 skip|update、多线程并发写入不丢记录。
 
 ## 范围与 Roadmap
 
-已实现（P1 + P2 MVP + P3 Resume）：工作区、SQLite schema / 迁移 / 仓储、Pydantic 校验、默认脱敏的审计与错误、STDIO 启动、Candidate / Evidence / Jobs / Resume / Applications、Markdown 与 CSV 导入导出。
+已实现（P1 + P2 + P3）：工作区、SQLite schema / 迁移 / 仓储、Pydantic 校验、默认脱敏的审计与错误、STDIO 启动，Candidate / Evidence / Jobs / Resume / Applications / Interviews / Assignments / Offers / Risk / Search & Summary 全部 42 个工具，Markdown 与 CSV 导入导出。
 
 尚未实现（架构文档后续阶段）：
 
-- P3 其余：Interview Session / Review、Take-home Assignment、Offer 对比、Risk Records、本地检索汇总工具。
 - P4：Codex / Claude Code / WorkBuddy / DeepSeek Harness 逐个真实配置与冒烟；多进程迁移锁与备份恢复演练。
 - 可选只读 Resources（`jobseeker://...`）与 MCP Prompts 不进入核心路径。
 - 数据库级加密（SQLCipher）不在范围内，建议依赖操作系统磁盘加密。
