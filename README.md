@@ -1,6 +1,6 @@
 # JobSeeker Copilot MCP Server
 
-[JobSeeker Copilot](../) Skill 的本地工具层与持久化组件。它把「候选人档案 / 证据 / 岗位 / 匹配分析 / 投递记录」暴露为标准 MCP 工具，让 Codex、Claude Code、WorkBuddy、DeepSeek Harness 等支持 MCP 的宿主读写**同一份由用户控制的本地数据**。
+[JobSeeker Copilot](https://github.com/LH-kevin) Skill 的本地工具层与持久化组件：把「候选人档案 / 证据 / 岗位 / 匹配分析 / 投递记录」暴露为标准 MCP 工具，让 Codex、Claude Code、WorkBuddy、DeepSeek Harness 等支持 MCP 的宿主读写**同一份由用户控制的本地数据**。
 
 - **本地优先**：数据只存在用户指定的工作区（SQLite + 私有文件），不依赖云端账号，不含任何自动上传。
 - **只做工具，不做判断**：意图识别、工作流编排、求职判断仍由 Skill 完成；本服务只负责校验、读写、导入导出。
