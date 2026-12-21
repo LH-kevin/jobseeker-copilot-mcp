@@ -1,13 +1,25 @@
 # JobSeeker Copilot MCP Server
 
-[JobSeeker Copilot](https://github.com/LH-kevin) Skill 的本地工具层与持久化组件：把「候选人档案 / 证据 / 岗位 / 匹配分析 / 简历版本 / 投递记录 / 面试与复盘 / 笔试作业 / Offer / 风险记录」暴露为标准 MCP 工具，让 Codex、Claude Code、WorkBuddy、DeepSeek Harness 等支持 MCP 的宿主读写**同一份由用户控制的本地数据**。
+[JobSeeker Copilot](./skills/jobseeker-copilot/SKILL.md)（本仓库内置 v0.3.3）的本地工具层与持久化组件：把「候选人档案 / 证据 / 岗位 / 匹配分析 / 简历版本 / 投递记录 / 面试与复盘 / 笔试作业 / Offer / 风险记录」暴露为标准 MCP 工具，让 Codex、Claude Code、WorkBuddy、DeepSeek Harness 等支持 MCP 的宿主读写**同一份由用户控制的本地数据**。
 
 - **本地优先**：数据只存在用户指定的工作区（SQLite + 私有文件），不依赖云端账号，不含任何自动上传。
 - **只做工具，不做判断**：意图识别、工作流编排、求职判断仍由 Skill 完成；本服务只负责校验、读写、导入导出。
 - **不代替用户行动**：没有登录招聘网站、自动投递、自动私信、自动提交测评或接受 Offer 的工具。
 - **不提供通用能力**：没有任意文件读写、Shell、任意 SQL、通用网络抓取工具。
 
-> 实现状态：Phase 0 设计稿 (`JobSeeker_Copilot_MCP_Phase0_Architecture_v0.2`) 的 P1 + P2 + P3 已全部实现（42 个工具，schema v3）。已通过 66 个单元测试与官方 MCP 客户端的 STDIO 端到端冒烟测试；P4 四宿主实测进度 1/4（WorkBuddy 已实测通过），其余见「Roadmap」。
+> 实现状态：P1 + P2 + P3 已全部实现（42 个工具，schema v3，服务版本 0.3.0），配套 Skill 为 v0.3.3（`skills/jobseeker-copilot/`）。已通过 66 个单元测试与官方 MCP 客户端的 STDIO 端到端冒烟测试；P4 四宿主实测进度 1/4（WorkBuddy 已实测通过），其余见「Roadmap」。
+
+## 仓库内容
+
+```text
+jobseeker-copilot-mcp/
+├─ src/jobseeker_mcp/        # MCP 服务：STDIO + SQLite，42 个工具
+├─ scripts/                  # STDIO 与宿主配置级冒烟脚本
+├─ tests/                    # 66 个单元测试
+└─ skills/jobseeker-copilot/ # 配套 Skill v0.3.3（Agent Skills 标准，纯 Markdown，无脚本）
+```
+
+分工：Skill 负责意图识别、工作流编排和求职判断；本 MCP 只负责校验、读写、导入导出。Skill 的 §6.1 约定了两者的联动方式——当宿主挂载了本服务的工具时，用户一句「投了 XX」「HR 回了」或一张岗位截图即可自动落库，不再让用户按字段填表。
 
 ## 快速开始
 
@@ -66,6 +78,10 @@ env = { PYTHONPATH = "E:/path/to/jobseeker-copilot-mcp/src" }
 ```
 
 > 不同宿主的配置字段与工具注解支持程度不完全一致；请以各宿主实测为准（文档 P4）。
+
+### 安装配套 Skill
+
+把 `skills/jobseeker-copilot/` 整个目录复制到宿主的 Skill 目录（WorkBuddy：`~/.workbuddy/skills/`；Claude Code：`~/.claude/skills/`；Codex：`~/.agents/skills/`），确认 `SKILL.md` 是 `jobseeker-copilot/` 的直接子文件；再按上面的示例配置 MCP。两者都启用后，在对话里说「投了 XX」「HR 回了」即可自动落库。
 
 ## 工具清单（42 个）
 
@@ -146,7 +162,7 @@ SQLite 表：`schema_migrations`、`candidate_profile`、`profile_versions`、`e
 
 尚未实现（架构文档后续阶段）：
 
-- P4：**WorkBuddy 实测通过**（2026-12-15）：`~/.workbuddy/mcp.json` 写入 `jobseeker-copilot`，Trust 后在真实新会话调用 `mcp__jobseeker-copilot__workspace_status`，返回 `initialized: true`、`schema_version: 3`、`app_version: 0.3.0`、`warnings: []`、`workspace_id: <workspace_id>`（真实工作区 `<workspace>`，由 `%LOCALAPPDATA%` 整目录迁入、`workspace_id` 与库内容保留，11 张表均为 0）；此前已由 `smoke_host_config.py` 完成配置级冒烟。注意：`mcp-approvals.json` 的信任记录绑定服务配置指纹，修改 `mcp.json` 里该服务的 command / args / env（例如改工作区路径）后旧 Trust 失效，需在「连接器管理 → 自定义连接器」重新信任一次，新会话才会重新挂出 42 个工具。Claude Code / Codex / DeepSeek Harness 待逐个配置；多进程迁移锁与备份恢复演练待做。
+- P4：**WorkBuddy 实测通过**（2026-12-15）：`~/.workbuddy/mcp.json` 写入 `jobseeker-copilot`，Trust 后在真实新会话调用 `mcp__jobseeker-copilot__workspace_status`，返回 `initialized: true`、`schema_version: 3`、`app_version: 0.3.0`、`warnings: []`（全新工作区，所有表均为空）；此前已由 `smoke_host_config.py` 完成配置级冒烟。注意：`mcp-approvals.json` 的信任记录绑定服务配置指纹，修改 `mcp.json` 里该服务的 command / args / env（例如改工作区路径）后旧 Trust 失效，需在「连接器管理 → 自定义连接器」重新信任一次，新会话才会重新挂出 42 个工具。Claude Code / Codex / DeepSeek Harness 待逐个配置；多进程迁移锁与备份恢复演练待做。
 - 可选只读 Resources（`jobseeker://...`）与 MCP Prompts 不进入核心路径。
 - 数据库级加密（SQLCipher）不在范围内，建议依赖操作系统磁盘加密。
 
